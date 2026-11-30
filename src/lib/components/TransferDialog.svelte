@@ -637,6 +637,7 @@
 				title={batch.album ?? batch.playlist ?? `${batch.count} tracks`}
 				details={batchInDetails}
 				tracks={batchInRows}
+				icon={batch.playlist && !batch.album ? 'playlist' : 'tracks'}
 			/>
 
 			{#if answering}
