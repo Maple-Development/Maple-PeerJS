@@ -92,7 +92,8 @@
 					{#each section.entries as entry (entry.id)}
 						{@const text = outcomeText(entry)}
 						<div class="bg-surface-container-low min-w-0 rounded-2xl px-4 py-3 opacity-80">
-							<p class="text-on-surface text-sm font-semibold wrap-anywhere">
+							<!-- Long titles are cut off; hovering shows the whole title. -->
+							<p class="text-on-surface truncate text-sm font-semibold" title={entry.title}>
 								{entry.title}
 							</p>
 							<p
