@@ -1,43 +1,35 @@
 import * as z from 'zod';
+// checks if the sent data meets our requirements
 
-/** The most files one batch can hold. */
 export const MAX_BATCH_FILES = 500;
 
-const transferBatchSchema = z
-	.object({
-		id: z.uuid(),
-		index: z.number().int().min(0),
-		count: z.number().int().min(2).max(MAX_BATCH_FILES),
-		size: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-		tracks: z
-			.array(
-				z.object({
-					title: z.string().max(200),
-					artist: z.string().max(200)
-				})
-			)
-			.max(MAX_BATCH_FILES)
-			.optional()
-	})
-	.refine((batch) => batch.index < batch.count, { message: 'Batch index out of range.' })
-	.refine((batch) => !batch.tracks || batch.tracks.length === batch.count, {
-		message: 'Batch track list does not match its count.'
-	});
+const byteCount = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 
-// checks if the sent data meets our requirements
-export const transferRequestSchema = z
-	.object({
-		targetDeviceId: z.string().min(1).max(128),
-		file: z.object({
-			name: z.string().trim().min(1).max(255),
-			size: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-			type: z.string().max(255)
-		}),
-		batch: transferBatchSchema.optional()
-	})
-	.refine((request) => !request.batch || request.batch.size >= request.file.size, {
-		message: 'Batch size is smaller than the file.'
-	});
+const transferFileSchema = z.object({
+	name: z.string().trim().min(1).max(255),
+	size: byteCount,
+	type: z.string().max(255)
+});
+
+const batchTrackSchema = z.object({
+	title: z.string().max(200),
+	artist: z.string().max(200),
+	file: transferFileSchema
+});
+
+const transferBatchSchema = z.object({
+	id: z.uuid(),
+	index: z.number().int().nonnegative(),
+	count: z.number().int().min(2).max(MAX_BATCH_FILES),
+	remainingBytes: byteCount,
+	tracks: z.array(batchTrackSchema).max(MAX_BATCH_FILES).optional()
+});
+
+export const transferRequestSchema = z.object({
+	targetDeviceId: z.string().min(1).max(128),
+	file: transferFileSchema,
+	batch: transferBatchSchema.optional()
+});
 
 export const deviceRegistrationSchema = z.object({
 	id: z.uuid(),
