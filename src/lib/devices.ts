@@ -1,18 +1,13 @@
 import { writable, get } from 'svelte/store';
 import { toast } from 'svelte-sonner';
 import { v4 as uuidv4 } from 'uuid';
-import type {
-	DeviceType,
-	OwnDevice,
-	TransferBatch,
-	TransferBatchTrack,
-	TransferEnded,
-	TransferFile,
-	TransferOffer,
-	TransferReply
-} from '$shared/types/peer';
+
+import type { OwnDevice, PeerClientEvents, TransferBatch } from '$shared/types/peer';
+import type { TransferBatchTrack, TransferEnded, TransferFile } from '$shared/types/peer';
+import type { TransferOffer, TransferReply } from '$shared/types/peer';
+
 import type { DataConnection, Peer } from 'peerjs';
-import type { MapleSocket, Song, TransferredTrackMetadata } from './types';
+import type { MapleSocket, Song, TransferredTrackMetadata as Meta } from './types';
 import type { DuplicateChoice } from './library';
 import { PEER_SERVER } from './api/server';
 import DeviceMessage from './components/DeviceMessage.svelte';
@@ -20,15 +15,14 @@ import { browser } from '$app/env';
 import { IFS } from './ifs';
 import { INTERNAL_LOCATION } from './preferences/usersettings';
 
-const OFFER_TIMEOUT_MS = 10_000;
-// In a batch, the sender offers the next file as soon as the last one ends. If none comes in this
-// long, the receiver stops waiting.
-const NEXT_FILE_TIMEOUT_MS = 30_000;
-/** The most tracks one batch can send (the server's limit). */
-export const MAX_BATCH_TRACKS = 500;
-// How long notices stay up once there's nothing left to cancel.
-const NOTICE_MS = 5_000;
+// Transfers between this account's devices. Each file is its own transfer: offered through the
+// server, then sent over a PeerJS connection. A batch sends several files one after another and
+// the receiver answers once for all of them.
 
+const OFFER_TIMEOUT_MS = 10_000;
+const NEXT_FILE_TIMEOUT_MS = 30_000; // a receiver stops waiting for a batch's next file
+export const MAX_BATCH_TRACKS = 500;
+const NOTICE_MS = 5_000;
 const CANCELLED_BY_SENDER = 'This transfer was canceled by the sender.';
 const CANCELLED_BY_RECEIVER = 'This transfer was canceled by the receiver.';
 const ENDED_UNEXPECTEDLY = 'Sorry, this transfer ended unexpectedly!';
@@ -38,361 +32,132 @@ const NO_RESPONSE = 'The other device stopped responding.';
 const CORRUPTED = 'The file arrived damaged.';
 const CANCELLED_BY_YOU = 'You canceled this transfer.';
 const STOPPED_SENDING = 'The other device stopped sending.';
-
 const DEVICE_ID_KEY = 'maple-transfer-device-id';
-// A name the user picked for this browser. Without one, a name is made from the browser and OS.
 const NAME_KEY = 'maple-device-custom-name';
 const MAX_NAME = 40;
 
-/** This account's online devices, as last published by the server. */
-export const devices = writable<OwnDevice[]>([]);
-
-/** This browser's device ID once known (empty until the first lookup finishes). */
-export const selfId = writable('');
-
-export interface IncomingTransfer {
-	offer: TransferOffer;
-	/**
-	 * pending: waiting for the user. answering: their acceptance is on its way to the server.
-	 * accepted: the file should start arriving. cancelled: the sender stopped it.
-	 * failed: it ended some other way. `error` says why for the last two.
-	 */
-	status: 'pending' | 'answering' | 'accepted' | 'cancelled' | 'failed';
-	/** Bytes received so far (from receiveChunks). */
-	received: number;
-	/** The whole file arrived, its checksum matched, and the server confirmed (peer:ended). */
-	completed?: boolean;
-	/** This device asked the server to cancel and is waiting for it to confirm. */
-	cancelling?: boolean;
-	/**
-	 * Once the file has arrived: the track already in this library that it duplicates (same ID,
-	 * or same title and artist), whether Maple stores it or it is in a linked folder (`linked`).
-	 * The user then picks what to do with it.
-	 */
-	duplicate?: { title: string; artist: string; linked: boolean };
-	/** Set when the file is part of an IncomingBatch, which the popup shows instead. */
-	batchId?: string;
-	error?: string;
-}
-
-/** Offers other devices have sent to this one, oldest first, until the user closes them. */
-export const incomingTransfers = writable<IncomingTransfer[]>([]);
-
-export interface OutgoingOffer {
-	transferId: string;
-	target: OwnDevice;
-	file: TransferFile;
-	/**
-	 * pending: waiting for the other device to answer (shown as a toast).
-	 * accepted: sending (shown in the transfer popup).
-	 * cancelled: the receiver stopped it. failed: it ended some other way.
-	 */
-	status: 'pending' | 'accepted' | 'cancelled' | 'failed';
-	/** What notices call the file, e.g. the track's title. */
-	label: string;
-	/** The file itself, sent once the other device's Peer is connected. */
-	data: Blob;
-	/** The track's library entry (minus its artwork), sent in the start message. */
-	track: TransferredTrackMetadata;
-	/** Bytes the receiver has acknowledged so far (from sendChunks). */
-	sent: number;
-	/** The receiver checked the file and reported it complete (peer:ended with 'completed'). */
-	completed?: boolean;
-	/** This device asked the server to cancel and is waiting for it to confirm. */
-	cancelling?: boolean;
-	/** Set when the file is part of the OutgoingBatch, which the popup shows instead. */
-	batchId?: string;
-	error?: string;
-}
-
-/**
- * Offers this device has sent that weren't declined or withdrawn. Accepted ones stay until
- * the user closes their popup, even after they end.
- */
-export const outgoingOffers = writable<OutgoingOffer[]>([]);
-
-/**
- * The tracks the user chose to send ("Send to Device", or several picked on the Transfers tab),
- * while they pick which device gets them. TransferDialog.svelte shows the picker; it's cleared
- * once they're sent (then `onSent` runs) or the picker is closed.
- */
-export const tracksToSend = writable<{ songs: Song[]; onSent?: () => void } | null>(null);
-
-/** How a batch handles a track the library already has: skip it, or as for one track. */
+type Reason = TransferEnded['reason'];
+type Retry = () => void;
+type Ended = 'cancelled' | 'failed';
+type BatchEnd = 'done' | Ended;
+type Result = 'imported' | 'skipped' | 'failed';
+type Flags = { completed?: boolean; cancelling?: boolean; batchId?: string; error?: string };
+type Duplicate = { duplicate?: { title: string; artist: string; linked: boolean } };
+type InBase = { offer: TransferOffer; status: 'pending' | 'answering' | 'accepted' | Ended };
+export type IncomingTransfer = Flags & Duplicate & InBase & { received: number };
+type OutBase = { transferId: string; target: OwnDevice; file: TransferFile; data: Blob };
+type OutState = { status: 'pending' | 'accepted' | Ended; label: string; sent: number };
+export type OutgoingOffer = Flags & OutBase & OutState & { track: Meta };
 export type BatchDuplicateChoice = DuplicateChoice | 'skip';
+export type OutgoingBatchItem = { song: Song; label: string; file: TransferFile; data: Blob };
+type BatchFlags = { transferId?: string; cancelling?: boolean; error?: string };
+type OutBatchBase = { id: string; target: OwnDevice; items: OutgoingBatchItem[]; index: number };
+type OutBatchCounts = { doneBytes: number; sent: number; failed: number; unreadable: number };
+type OutBatchState = { status: 'offered' | 'sending' | BatchEnd; results: ('sent' | 'failed')[] };
+export type OutgoingBatch = BatchFlags & OutBatchBase & OutBatchCounts & OutBatchState;
+type Known = (Pick<TransferBatchTrack, 'title' | 'artist'> | undefined)[];
+type InBatchBase = { id: string; sender: OwnDevice; count: number; size: number; known: Known };
+type InBatchList = { tracks?: TransferBatch['tracks']; start: number; position: number };
+type InBatchSave = { location: string; folderName?: string; onDuplicate: BatchDuplicateChoice };
+type InBatchCounts = { settled: number; doneBytes: number; imported: number; skipped: number };
+type InBatchStatus = 'pending' | 'answering' | 'receiving' | BatchEnd;
+type InBatchState = { status: InBatchStatus; failed: number; results: Result[] };
+type InBatchMore = InBatchSave & InBatchCounts & InBatchState;
+export type IncomingBatch = BatchFlags & InBatchBase & InBatchList & InBatchMore;
+export type TransferOutcome = 'sent' | 'imported' | 'discarded' | 'declined' | 'expired' | Ended;
+type FinishedBase = { id: string; direction: 'in' | 'out'; title: string; artist?: string };
+type FinishedInfo = { size: number; peer: string; outcome: TransferOutcome; detail?: string };
+export type FinishedTransfer = FinishedBase & FinishedInfo & { batch?: string; endedAt: number };
 
-/** One file of the batch this device is sending. */
-export interface OutgoingBatchItem {
-	song: Song;
-	/** What notices call it, e.g. the track's title. */
-	label: string;
-	file: TransferFile;
-	data: Blob;
-}
-
-/**
- * Several tracks this device is sending to one other device. Each file is its own transfer,
- * offered once the one before it ends (the server allows one at a time per sender). The other
- * device accepts the first and then the rest by itself.
- */
-export interface OutgoingBatch {
-	id: string;
-	target: OwnDevice;
-	items: OutgoingBatchItem[];
-	/** The item on offer or being sent (an index into items). */
-	index: number;
-	/**
-	 * offered: waiting for the other device to accept (shown as a toast). sending: accepted;
-	 * the files go one after another (shown in the transfer popup). done: every file had its
-	 * turn. cancelled / failed: it stopped early; `error` says why.
-	 */
-	status: 'offered' | 'sending' | 'done' | 'cancelled' | 'failed';
-	/** The current item's transfer, once the server has taken its offer. */
-	transferId?: string;
-	/** Bytes of the items whose turn is over, sent or not. */
-	doneBytes: number;
-	/** Items the other device checked and kept. */
-	sent: number;
-	/** Items whose transfer failed (the batch went on without them). */
-	failed: number;
-	/** How each item whose turn is over went, by its index. */
-	results: ('sent' | 'failed')[];
-	/** Tracks the user picked that this device couldn't read, so they were left out. */
-	unreadable: number;
-	/** This device asked to stop the batch and is waiting for the server to confirm. */
-	cancelling?: boolean;
-	error?: string;
-}
-
-/** The batch this device is sending, until the user closes its popup. One at a time. */
+export const devices = writable<OwnDevice[]>([]);
+export const selfId = writable('');
+export const incomingTransfers = writable<IncomingTransfer[]>([]);
+export const outgoingOffers = writable<OutgoingOffer[]>([]);
+export const tracksToSend = writable<{ songs: Song[]; onSent?: () => void } | null>(null);
 export const outgoingBatch = writable<OutgoingBatch | null>(null);
-
-/** Several tracks another device is sending to this one (see OutgoingBatch). */
-export interface IncomingBatch {
-	id: string;
-	sender: OwnDevice;
-	/** Files still to come when the batch was offered to this device, and their bytes. */
-	count: number;
-	size: number;
-	/**
-	 * Those files' tracks and files, in order, as the sender listed them. Once accepted, only
-	 * files that match this list are taken. Missing if this tab first heard of the batch partway
-	 * through (only the first offer carries the list).
-	 */
-	tracks?: TransferBatch['tracks'];
-	/**
-	 * The tracks of files that have started arriving, from their start messages, by their place
-	 * in the batch. Fills in the list when `tracks` is missing.
-	 */
-	known: (Pick<TransferBatchTrack, 'title' | 'artist'> | undefined)[];
-	/** The batch index of this device's first file, which `tracks` and `results` count from. */
-	start: number;
-	/** Where the file on offer or arriving now is in `tracks`. */
-	position: number;
-	/**
-	 * pending: waiting for the user. answering: their acceptance is on its way. receiving: the
-	 * files are arriving, and each is added to the library as it does. done: every file had its
-	 * turn. cancelled / failed: it stopped early; `error` says why.
-	 */
-	status: 'pending' | 'answering' | 'receiving' | 'done' | 'cancelled' | 'failed';
-	/** The transfer of the file on offer or arriving now. */
-	transferId?: string;
-	/** Where the files are saved: INTERNAL_LOCATION or a linked folder's ID, and its name. */
-	location: string;
-	folderName?: string;
-	onDuplicate: BatchDuplicateChoice;
-	/** Files whose transfer has ended (any way), and their bytes. */
-	settled: number;
-	doneBytes: number;
-	/** How the settled files went. Adding one to the library finishes a little after it arrives. */
-	imported: number;
-	skipped: number;
-	failed: number;
-	/** How each file went once it's settled and added, by its place in `tracks`. */
-	results: ('imported' | 'skipped' | 'failed')[];
-	/** This device asked to stop the batch and is waiting for the server to confirm. */
-	cancelling?: boolean;
-	error?: string;
-}
-
-/** Batches other devices are sending to this one, oldest first, until the user closes them. */
 export const incomingBatches = writable<IncomingBatch[]>([]);
-
-let socket: MapleSocket | null = null;
-
-/**
- * The Peer this tab opened for each accepted transfer, by transfer ID: the sender's once its
- * offer is accepted, the receiver's once it accepts. Resolves when the Peer is open.
- */
-const peers = new Map<string, Promise<Peer>>();
-
-/**
- * How a transfer ended. sent: the receiver checked the whole file. imported / discarded: the
- * receiver kept it or threw it away. declined / expired: the offer was turned down or nobody
- * answered. cancelled: either side stopped it. failed: it ended some other way.
- */
-export type TransferOutcome =
-	| 'sent'
-	| 'imported'
-	| 'discarded'
-	| 'declined'
-	| 'expired'
-	| 'cancelled'
-	| 'failed';
-
-/** A transfer that has ended, as the Transfers tab lists it. */
-export interface FinishedTransfer {
-	id: string;
-	/** in: another device sent it to this one. out: this device sent it. */
-	direction: 'in' | 'out';
-	/** The track's title, or the file name if this device never got the track's metadata. */
-	title: string;
-	artist?: string;
-	size: number;
-	/** The other device's name. */
-	peer: string;
-	outcome: TransferOutcome;
-	/** Why it ended, when there's more to say than the outcome. */
-	detail?: string;
-	/** The batch it was part of, if any. */
-	batch?: string;
-	endedAt: number;
-}
-
-/**
- * Transfers that ended while this tab was open, newest first. Kept in memory only, so a
- * reload clears it. Each transfer is added once, when it ends, even if its popup is still open.
- */
 export const transferHistory = writable<FinishedTransfer[]>([]);
 
-/**
- * IDs already added, so a transfer that ends two ways at once (a cancel racing the server's
- * peer:ended) shows once. Not emptied by clearTransferHistory.
- */
-const recorded = new Set<string>();
-
+let socket: MapleSocket | null = null;
+const peers = new Map<string, Promise<Peer>>();
+const recorded = new Set<string>(); // so a transfer that ends two ways at once is listed once
+const receivedFiles = new Map<string, { audio: Blob; track: Meta }>();
+const nextFileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const findIn = (id: string) => get(incomingTransfers).find((t) => t.offer.id === id);
+const findOut = (id: string) => get(outgoingOffers).find((o) => o.transferId === id);
+const findBatchIn = (id: string) => get(incomingBatches).find((b) => b.id === id);
+const errorText = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
+const setAt = <T>(list: T[], at: number, value: T) => Object.assign([...list], { [at]: value });
+function updateIncoming(id: string, change: (t: IncomingTransfer) => IncomingTransfer) {
+	incomingTransfers.update((list) => list.map((t) => (t.offer.id === id ? change(t) : t)));
+}
+function updateOutgoing(id: string, change: (o: OutgoingOffer) => OutgoingOffer) {
+	outgoingOffers.update((list) => list.map((o) => (o.transferId === id ? change(o) : o)));
+}
+function updateOutgoingBatch(id: string, change: (b: OutgoingBatch) => OutgoingBatch) {
+	outgoingBatch.update((b) => (b?.id === id ? change(b) : b));
+}
+function updateIncomingBatch(id: string, change: (b: IncomingBatch) => IncomingBatch) {
+	incomingBatches.update((list) => list.map((b) => (b.id === id ? change(b) : b)));
+}
 function record(entry: Omit<FinishedTransfer, 'endedAt'>) {
 	if (recorded.has(entry.id)) return;
 	recorded.add(entry.id);
 	transferHistory.update((list) => [{ ...entry, endedAt: Date.now() }, ...list]);
 }
-
-function recordOutgoing(offer: OutgoingOffer, outcome: TransferOutcome, detail?: string) {
-	record({
-		id: offer.transferId,
-		direction: 'out',
-		title: offer.label,
-		artist: offer.track.artist || undefined,
-		size: offer.file.size,
-		peer: offer.target.name,
-		outcome,
-		detail,
-		batch: offer.batchId
-	});
+type Outcome = [outcome: TransferOutcome, detail?: string];
+function recordOutgoing(o: OutgoingOffer, ...[outcome, detail]: Outcome) {
+	const base = { id: o.transferId, title: o.label, artist: o.track.artist || undefined };
+	const info = { size: o.file.size, peer: o.target.name, outcome, detail, batch: o.batchId };
+	record({ ...base, ...info, direction: 'out' });
 }
-
-/** `track` is the metadata the sender sent, once it has arrived. */
-function recordIncoming(
-	transfer: IncomingTransfer,
-	outcome: TransferOutcome,
-	detail?: string,
-	track?: TransferredTrackMetadata
-) {
-	record({
-		id: transfer.offer.id,
-		direction: 'in',
-		title: track?.title || transfer.offer.file.name,
-		artist: track?.artist || undefined,
-		size: transfer.offer.file.size,
-		peer: transfer.offer.sender.name,
-		outcome,
-		detail,
-		batch: transfer.batchId
-	});
+function recordIncoming(t: IncomingTransfer, ...[outcome, detail, track]: [...Outcome, Meta?]) {
+	const { id, file, sender } = t.offer;
+	const base = { id, title: track?.title || file.name, artist: track?.artist || undefined };
+	const info = { size: file.size, peer: sender.name, outcome, detail, batch: t.batchId };
+	record({ ...base, ...info, direction: 'in' });
 }
-
-/** Empty the Transfers tab's history. Transfers that haven't ended aren't affected. */
-export function clearTransferHistory() {
-	transferHistory.set([]);
-}
-
-/** Files that fully arrived and checked out, kept until the user confirms or closes them. */
-const receivedFiles = new Map<string, { audio: Blob; track: TransferredTrackMetadata }>();
-
-/** Create this tab's Peer for a transfer and wait until the PeerServer has given it an ID. */
+export const clearTransferHistory = () => transferHistory.set([]);
 function openPeer(transferId: string): Promise<Peer> {
 	const opening = (async () => {
 		if (!browser) throw new Error('Peers can only be opened in the browser.');
-		// peerjs needs browser APIs, and its CommonJS build breaks server rendering, so it only
-		// loads once a transfer starts. Don't import peerManager statically from this module.
-		const { createPeer } = await import('./peerManager');
-		const peer = createPeer(PEER_SERVER);
+		// peerjs needs browser APIs and breaks server rendering, so it loads only when needed.
+		const peer = (await import('./peerManager')).createPeer(PEER_SERVER);
 		await new Promise<void>((resolve, reject) => {
 			peer.once('open', () => resolve());
-			peer.once('error', (error) => {
-				peer.destroy();
-				reject(error);
-			});
+			peer.once('error', (error) => reject((peer.destroy(), error)));
 		});
 		return peer;
 	})();
 	peers.set(transferId, opening);
 	return opening;
 }
-
-/** Destroy this tab's Peer for a transfer, closing its connections. */
 function closePeer(transferId: string) {
 	const opening = peers.get(transferId);
 	if (!opening) return;
 	peers.delete(transferId);
 	opening.then((peer) => peer.destroy()).catch(() => {});
 }
-
-/**
- * One ID per browser, shared by all its tabs, so they show up as a single device.
- * The lock stops two tabs opened at once from each creating a different ID.
- */
 export async function getBrowserDeviceId(): Promise<string> {
 	const readOrCreate = () => {
 		let id = localStorage.getItem(DEVICE_ID_KEY);
-		if (!id) {
-			// uuidv4 rather than crypto.randomUUID: the latter only exists on https/localhost,
-			// and the server requires a UUID.
-			id = uuidv4();
-			localStorage.setItem(DEVICE_ID_KEY, id);
-		}
+		if (!id) localStorage.setItem(DEVICE_ID_KEY, (id = uuidv4())); // randomUUID needs https
 		return id;
 	};
-	// navigator.locks is also https/localhost-only; fall back to no lock elsewhere (e.g. a LAN IP).
 	return navigator.locks ? navigator.locks.request(DEVICE_ID_KEY, readOrCreate) : readOrCreate();
 }
-
-/** e.g. "Chrome on Windows", used until the user renames this device. */
+const BROWSERS = [/Edg\//, 'Edge', /OPR\//, 'Opera', /Firefox\//, 'Firefox', /Chrome\//, 'Chrome'];
+const SYSTEMS = [/iPhone|iPad/, 'iOS', /Android/, 'Android', /Windows/, 'Windows'];
+const MORE_SYSTEMS = [/Mac OS X/, 'macOS', /Linux/, 'Linux'];
+function match(ua: string, pairs: (RegExp | string)[]) {
+	const at = pairs.findIndex((p) => p instanceof RegExp && p.test(ua));
+	return at < 0 ? undefined : (pairs[at + 1] as string);
+}
 function defaultName(): string {
 	const ua = navigator.userAgent;
-	const browser = /Edg\//.test(ua)
-		? 'Edge'
-		: /OPR\//.test(ua)
-			? 'Opera'
-			: /Firefox\//.test(ua)
-				? 'Firefox'
-				: /Chrome\//.test(ua)
-					? 'Chrome'
-					: /Safari\//.test(ua)
-						? 'Safari'
-						: 'Browser';
-	const os = /iPhone|iPad/.test(ua)
-		? 'iOS'
-		: /Android/.test(ua)
-			? 'Android'
-			: /Windows/.test(ua)
-				? 'Windows'
-				: /Mac OS X/.test(ua)
-					? 'macOS'
-					: /Linux/.test(ua)
-						? 'Linux'
-						: '';
-	return os ? `${browser} on ${os}` : browser;
+	const name = match(ua, [...BROWSERS, /Safari\//, 'Safari']) ?? 'Browser';
+	const os = match(ua, [...SYSTEMS, ...MORE_SYSTEMS]);
+	return os ? `${name} on ${os}` : name;
 }
 
 /** Whether this browser runs on a phone or tablet, for the icon other devices show for it. */
@@ -412,342 +177,195 @@ function currentName(): string {
 /** Register this browser as a device whenever the socket (re)connects, and track the device list. */
 export function watchDevices(client: MapleSocket) {
 	socket = client;
-	const idPromise = getBrowserDeviceId().then((id) => {
-		selfId.set(id);
-		return id;
-	});
-
-	client.on('connect', async () => {
-		client.emit('peer:register', { id: await idPromise, name: currentName(), deviceType: detectDeviceType() });
-	});
-
+	const myId = getBrowserDeviceId();
+	myId.then((id) => selfId.set(id));
+	const name = () => localStorage.getItem(NAME_KEY)?.trim() || defaultName();
+	client.on('connect', async () => client.emit('peer:register', { id: await myId, name: name() }));
 	client.on('peer:devices', (list) => {
 		devices.set(list);
-		// The server sends peer:ended when a participant goes offline; this only catches
-		// anything that slipped through.
-		const online = new Set(list.map((device) => device.id));
-		for (const offer of get(outgoingOffers)) {
-			if (!online.has(offer.target.id)) endOutgoing(offer, 'disconnected');
-		}
-		for (const { offer } of get(incomingTransfers)) {
-			if (!online.has(offer.sender.id)) endIncoming(offer.id, 'disconnected');
-		}
-		// A batch can be between files, with no transfer for the server to end.
-		for (const batch of get(incomingBatches)) {
-			if (!online.has(batch.sender.id)) endIncomingBatch(batch.id, 'failed', ENDED_UNEXPECTEDLY);
-		}
-		const sending = get(outgoingBatch);
-		if (sending && !online.has(sending.target.id)) endOutgoingBatch('failed', ENDED_UNEXPECTEDLY);
+		dropDevices((id) => !list.some((device) => device.id === id));
 	});
-
-	// TransferDialog.svelte shows these as a popup.
 	client.on('peer:incoming', (offer) => {
-		if (offer.batch) {
-			receiveBatchOffer(offer, offer.batch);
-			return;
-		}
-		incomingTransfers.update((list) => [...list, { offer, status: 'pending', received: 0 }]);
+		if (offer.batch) receiveBatchOffer(offer, offer.batch);
+		else incomingTransfers.update((list) => [...list, { offer, status: 'pending', received: 0 }]);
 	});
-
 	client.on('peer:decision', ({ transferId, accepted }) => {
-		const offer = get(outgoingOffers).find((o) => o.transferId === transferId);
+		const offer = findOut(transferId);
 		if (offer?.status !== 'pending' || offer.cancelling) return;
-
-		if (!accepted) {
-			endOutgoing(offer, 'cancelled');
-			return;
-		}
-
-		// The server checked this tab when the answer came in; make sure the other device
-		// hasn't gone offline since, before treating the transfer as on.
-		if (!client.connected || !get(devices).some((device) => device.id === offer.target.id)) {
-			endOutgoing(offer, 'disconnected');
-			return;
-		}
-
-		// The transfer popup takes over from the "waiting" notice.
+		if (!accepted) return endOutgoing(offer, 'cancelled');
+		// Make sure the other device hasn't gone offline since it answered.
+		const online = get(devices).some((d) => d.id === offer.target.id);
+		if (!client.connected || !online) return endOutgoing(offer, 'disconnected');
 		updateOutgoing(transferId, (o) => ({ ...o, status: 'accepted' }));
 		toast.dismiss(transferId);
-		if (offer.batchId) {
-			const batch = get(outgoingBatch);
-			if (batch?.id === offer.batchId && batch.status === 'offered') {
-				outgoingBatch.set({ ...batch, status: 'sending' });
-				toast.dismiss(batch.id);
-			}
+		const batch = get(outgoingBatch);
+		if (offer.batchId && batch?.id === offer.batchId && batch.status === 'offered') {
+			outgoingBatch.set({ ...batch, status: 'sending' });
+			toast.dismiss(batch.id);
 		}
-		// The sender creates its Peer now that the offer is accepted. It connects once
-		// peer:connect brings the receiver's peer ID.
 		openPeer(transferId).catch(() => failOutgoing(transferId, NO_PEER_SERVER));
 	});
-
-	// The receiver's Peer is ready: connect to it and start the transfer.
 	client.on('peer:connect', async ({ transferId, peerId }) => {
 		const opening = peers.get(transferId);
-		const offer = get(outgoingOffers).find((o) => o.transferId === transferId);
+		const offer = findOut(transferId);
 		if (!opening || !offer) return;
-		const { data, track } = offer;
-
 		const { connectToPeer, sendStart, sendChunks, sendEnd } = await import('./peerManager');
 		let conn: DataConnection;
 		try {
 			conn = await connectToPeer(await opening, peerId);
 		} catch {
-			failOutgoing(transferId, NO_CONNECTION);
-			return;
+			return failOutgoing(transferId, NO_CONNECTION);
 		}
-		if (peers.get(transferId) !== opening) {
-			conn.close(); // ended while connecting
-			return;
-		}
-
+		if (peers.get(transferId) !== opening) return conn.close();
+		const progress = (sent: number) => updateOutgoing(transferId, (o) => ({ ...o, sent }));
 		try {
-			// Tell the receiver what's coming (with the track's metadata) and wait for its ack
-			// (nextOffset 0).
-			await sendStart(conn, transferId, data.size, track);
-			// Send the file; resolves with its SHA-256 once the receiver has acked every byte. The
-			// acks drive the popup's progress bar.
-			const checksum = await sendChunks(conn, data, (bytes) =>
-				updateOutgoing(transferId, (o) => ({ ...o, sent: bytes }))
-			);
-			// The receiver checks the file against this, then reports it with peer:finish. The
-			// server's peer:ended (reason 'completed') marks it done here.
-			await sendEnd(conn, checksum);
+			await sendStart(conn, transferId, offer.data.size, offer.track);
+			await sendEnd(conn, await sendChunks(conn, offer.data, progress));
 		} catch {
 			if (peers.get(transferId) === opening) failOutgoing(transferId, NO_RESPONSE);
 		}
 	});
-
-	// Sent to both sides whenever a transfer stops early, including to whoever stopped it.
-	// That side has already dropped the transfer locally, so only the other side reacts.
 	client.on('peer:ended', ({ transferId, reason }) => {
 		endIncoming(transferId, reason);
-		const offer = get(outgoingOffers).find((o) => o.transferId === transferId);
+		const offer = findOut(transferId);
 		if (offer) endOutgoing(offer, reason);
 	});
-
 	client.on('disconnect', () => {
 		devices.set([]);
-		// The server ends every transfer this tab was part of when it disconnects.
-		for (const offer of get(outgoingOffers)) endOutgoing(offer, 'disconnected');
-		for (const { offer } of get(incomingTransfers)) endIncoming(offer.id, 'disconnected');
-		for (const batch of get(incomingBatches)) {
-			endIncomingBatch(batch.id, 'failed', ENDED_UNEXPECTEDLY);
-		}
-		endOutgoingBatch('failed', ENDED_UNEXPECTEDLY);
+		dropDevices(() => true);
 	});
 }
-
+/** End everything that involves a device for which `gone` is true. */
+function dropDevices(gone: (id: string) => boolean) {
+	for (const o of get(outgoingOffers)) if (gone(o.target.id)) endOutgoing(o, 'disconnected');
+	for (const { offer: o } of get(incomingTransfers)) {
+		if (gone(o.sender.id)) endIncoming(o.id, 'disconnected');
+	}
+	for (const b of get(incomingBatches)) {
+		if (gone(b.sender.id)) endIncomingBatch(b.id, 'failed', ENDED_UNEXPECTEDLY);
+	}
+	const sending = get(outgoingBatch);
+	if (sending && gone(sending.target.id)) endOutgoingBatch('failed', ENDED_UNEXPECTEDLY);
+}
 function removeOutgoing(transferId: string) {
 	closePeer(transferId);
-	outgoingOffers.update((offers) => offers.filter((o) => o.transferId !== transferId));
+	outgoingOffers.update((list) => list.filter((o) => o.transferId !== transferId));
 }
-
-function updateOutgoing(transferId: string, change: (offer: OutgoingOffer) => OutgoingOffer) {
-	outgoingOffers.update((offers) =>
-		offers.map((o) => (o.transferId === transferId ? change(o) : o))
-	);
-}
-
-/**
- * Sending broke on this device: show why in the transfer popup. Only the receiver calls
- * peer:finish, so the sender doesn't report this to the server; closing the Peer drops the
- * connection, which the receiver notices.
- */
 function failOutgoing(transferId: string, error: string) {
 	closePeer(transferId);
-	const offer = get(outgoingOffers).find((o) => o.transferId === transferId);
+	const offer = findOut(transferId);
 	if (!offer || isOver(offer) || offer.completed) return;
 	updateOutgoing(transferId, (o) => ({ ...o, status: 'failed', error }));
 	recordOutgoing(offer, 'failed', error);
-	// A batch waits for the server to end this file before offering the next, so tell it now
-	// rather than wait for the receiver to notice.
 	if (offer.batchId) void finishTransfer(transferId, 'failed');
 }
-
-/**
- * An offer this device sent ended (on the server, or because the other device went offline).
- * A batch then moves on to its next file.
- */
-function endOutgoing(offer: OutgoingOffer, reason: TransferEnded['reason']) {
-	const state = get(outgoingOffers).find((o) => o.transferId === offer.transferId) ?? offer;
+function endOutgoing(offer: OutgoingOffer, reason: Reason) {
+	const state = findOut(offer.transferId) ?? offer;
 	endOutgoingOffer(state, reason);
 	if (state.batchId) outgoingItemEnded(state, reason);
 }
-
-/** Say why an offer this device sent was ended by the other side (or the network). */
-function endOutgoingOffer(offer: OutgoingOffer, reason: TransferEnded['reason']) {
-	// The server has dropped the transfer, so the Peer has nothing left to do.
-	closePeer(offer.transferId);
-	// Once it's done, the other device going offline afterwards doesn't undo it.
+function endOutgoingOffer(offer: OutgoingOffer, reason: Reason) {
+	const id = offer.transferId;
+	closePeer(id);
 	if (isOver(offer) || offer.completed) return;
-	// The receiver checked the file and reported it with peer:finish. The popup's Done button
-	// takes it from here.
 	if (reason === 'completed') {
-		updateOutgoing(offer.transferId, (o) => ({ ...o, completed: true, sent: o.file.size }));
-		recordOutgoing(offer, 'sent');
-		return;
+		updateOutgoing(id, (o) => ({ ...o, completed: true, sent: o.file.size }));
+		return recordOutgoing(offer, 'sent');
 	}
-	// This device asked for it: the server ending it is the confirmation.
 	if (offer.cancelling) {
 		recordOutgoing(offer, 'cancelled', CANCELLED_BY_YOU);
-		removeOutgoing(offer.transferId);
-		toast.dismiss(offer.transferId);
-		return;
+		removeOutgoing(id);
+		return toast.dismiss(id);
 	}
-
-	// Once accepted it's in the popup, which keeps it on screen and says why.
 	if (offer.status === 'accepted') {
-		updateOutgoing(offer.transferId, (o) =>
-			reason === 'cancelled'
-				? { ...o, status: 'cancelled', error: CANCELLED_BY_RECEIVER }
-				: { ...o, status: 'failed', error: ENDED_UNEXPECTEDLY }
-		);
-		if (reason === 'cancelled') recordOutgoing(offer, 'cancelled', CANCELLED_BY_RECEIVER);
-		else recordOutgoing(offer, 'failed', ENDED_UNEXPECTEDLY);
-		return;
+		const status = reason === 'cancelled' ? 'cancelled' : 'failed';
+		const error = status === 'cancelled' ? CANCELLED_BY_RECEIVER : ENDED_UNEXPECTEDLY;
+		updateOutgoing(id, (o) => ({ ...o, status, error }));
+		return recordOutgoing(offer, status, error);
 	}
-
-	// Still waiting for an answer: replace the "waiting" notice.
-	removeOutgoing(offer.transferId);
+	removeOutgoing(id);
 	if (reason === 'expired') recordOutgoing(offer, 'expired');
 	else if (reason === 'cancelled') recordOutgoing(offer, 'declined');
 	else recordOutgoing(offer, 'failed', ENDED_UNEXPECTEDLY);
-	// A batch has its own notices (see outgoingItemEnded).
-	if (offer.batchId) return;
-	const what = `"${offer.file.name}"`;
-	// Same id as the "waiting" / "accepted" notice, so this replaces it. The replacement keeps
-	// any option it doesn't set, so the old Cancel button has to be cleared explicitly.
-	const options = { id: offer.transferId, duration: NOTICE_MS, action: undefined };
-
-	if (reason === 'expired') {
-		// Nothing is left on either device, so the user can simply offer it again.
-		toast.info(DeviceMessage, {
-			...options,
-			componentProps: { device: offer.target.name, after: " didn't answer in time" },
-			description: `The offer for "${offer.label}" expired.`,
-			action: {
-				label: 'Try again',
-				onClick: () => void retryOffer(offer)
-			}
-		});
-	} else if (reason !== 'cancelled') {
-		toast.error(ENDED_UNEXPECTEDLY, { ...options, description: offer.file.name });
-	} else {
-		toast.info(DeviceMessage, {
-			...options,
-			componentProps: { device: offer.target.name, after: ` declined ${what}` }
-		});
-	}
+	if (offer.batchId) return; // a batch has its own notices
+	const names = [`"${offer.label}"`, `"${offer.file.name}"`, offer.file.name] as const;
+	notifyUnanswered(id, offer.target.name, names, reason, () => void retryOffer(offer));
 }
-
 async function retryOffer(offer: OutgoingOffer) {
 	const reply = await sendOffer(offer.target, offer.file, offer.data, offer.track, offer.label);
 	if (!reply.ok) toast.error(reply.error);
 }
-
-function updateIncoming(id: string, change: (transfer: IncomingTransfer) => IncomingTransfer) {
-	incomingTransfers.update((list) => list.map((t) => (t.offer.id === id ? change(t) : t)));
+type Names = readonly [expired: string, declined: string, failed: string];
+function notifyUnanswered(id: string, device: string, names: Names, reason: Reason, retry: Retry) {
+	const [expired, declined, failed] = names;
+	const options = { id, duration: NOTICE_MS, action: undefined };
+	if (reason === 'cancelled') {
+		const componentProps = { device, after: ` declined ${declined}` };
+		return toast.info(DeviceMessage, { ...options, componentProps });
+	}
+	if (reason !== 'expired')
+		return toast.error(ENDED_UNEXPECTEDLY, { ...options, description: failed });
+	const componentProps = { device, after: " didn't answer in time" };
+	const action = { label: 'Try again', onClick: retry };
+	const description = `The offer for ${expired} expired.`;
+	toast.info(DeviceMessage, { ...options, componentProps, description, action });
 }
-
-/** Whether a transfer, either way, has stopped and only needs closing. */
-export function isOver(transfer: { status: string }): boolean {
-	return transfer.status === 'cancelled' || transfer.status === 'failed';
-}
-
-/**
- * An offer to this device ended (on the server, or because the sender went offline). In a
- * batch, a file that arrived is then added to the library.
- */
-function endIncoming(id: string, reason: TransferEnded['reason']) {
-	const batchId = get(incomingTransfers).find((t) => t.offer.id === id)?.batchId;
+export const isOver = (t: { status: string }) => t.status === 'cancelled' || t.status === 'failed';
+function endIncoming(id: string, reason: Reason) {
+	const batchId = findIn(id)?.batchId;
 	endIncomingTransfer(id, reason);
 	if (batchId) incomingItemEnded(batchId, id, reason);
 }
-
-/** Keep an incoming offer the sender (or the network) ended on screen, saying why. */
-function endIncomingTransfer(id: string, reason: TransferEnded['reason']) {
-	// The server has dropped the transfer, so the Peer has nothing left to do.
+function endIncomingTransfer(id: string, reason: Reason) {
 	closePeer(id);
-	const transfer = get(incomingTransfers).find((t) => t.offer.id === id);
-	// It already arrived; the sender going offline afterwards doesn't take it back.
+	const transfer = findIn(id);
 	if (transfer?.completed) return;
-	// This tab reported it complete with peer:finish; this is the server confirming it.
 	if (reason === 'completed') {
-		if (transfer && !isOver(transfer)) {
-			updateIncoming(id, (t) => ({ ...t, completed: true, received: t.offer.file.size }));
-		}
-		return;
+		if (!transfer || isOver(transfer)) return;
+		return updateIncoming(id, (t) => ({ ...t, completed: true, received: t.offer.file.size }));
 	}
-	// This device asked for it: the server ending it is the confirmation.
 	if (transfer?.cancelling) {
 		recordIncoming(transfer, 'cancelled', CANCELLED_BY_YOU);
-		closeIncoming(id);
-		return;
-	}
-	// Nobody answered in time. The sender is told and can offer it again, so there's nothing
-	// for this device to keep.
-	if (reason === 'expired' && transfer && !isOver(transfer)) {
-		recordIncoming(transfer, 'expired');
-		closeIncoming(id);
-		if (transfer.batchId) return; // the batch says so instead
-		toast.info(DeviceMessage, {
-			componentProps: {
-				before: 'The offer from ',
-				device: transfer.offer.sender.name,
-				after: ' expired'
-			},
-			description: transfer.offer.file.name,
-			duration: NOTICE_MS
-		});
-		return;
+		return closeIncoming(id);
 	}
 	if (!transfer || isOver(transfer)) return;
-	if (reason === 'cancelled') {
-		updateIncoming(id, (t) => ({ ...t, status: 'cancelled', error: CANCELLED_BY_SENDER }));
-		recordIncoming(transfer, 'cancelled', CANCELLED_BY_SENDER);
-	} else {
-		updateIncoming(id, (t) => ({ ...t, status: 'failed', error: ENDED_UNEXPECTEDLY }));
-		recordIncoming(transfer, 'failed', ENDED_UNEXPECTEDLY);
+	if (reason === 'expired') {
+		recordIncoming(transfer, 'expired');
+		closeIncoming(id);
+		if (!transfer.batchId) notifyExpired(transfer.offer.sender.name, transfer.offer.file.name);
+		return;
 	}
+	const status = reason === 'cancelled' ? 'cancelled' : 'failed';
+	const error = status === 'cancelled' ? CANCELLED_BY_SENDER : ENDED_UNEXPECTEDLY;
+	updateIncoming(id, (t) => ({ ...t, status, error }));
+	recordIncoming(transfer, status, error);
 }
-
-/** Accept or decline an incoming offer. Only the first answer counts. */
+function notifyExpired(device: string, description: string) {
+	const componentProps = { before: 'The offer from ', device, after: ' expired' };
+	toast.info(DeviceMessage, { componentProps, description, duration: NOTICE_MS });
+}
 export async function answerOffer(id: string, accepted: boolean) {
-	const transfer = get(incomingTransfers).find((t) => t.offer.id === id);
+	const transfer = findIn(id);
 	if (transfer?.status !== 'pending') return;
-
 	if (!accepted) {
 		recordIncoming(transfer, 'declined');
 		closeIncoming(id);
-		await respondToOffer(id, false);
-		return;
+		return void (await respondToOffer(id, false));
 	}
-
 	updateIncoming(id, (t) => ({ ...t, status: 'answering' }));
-
-	const reply = await respondToOffer(id, accepted);
-	// It may have failed meanwhile (e.g. the sender went offline); keep that reason.
-	if (get(incomingTransfers).find((t) => t.offer.id === id)?.status !== 'answering') return;
-
-	if (!reply.ok) {
-		updateIncoming(id, (t) => ({ ...t, status: 'failed', error: reply.error }));
-		recordIncoming(transfer, 'failed', reply.error);
-		if (transfer.batchId) {
-			// Make sure the sender isn't left waiting for this file, then stop the batch.
-			closeIncoming(id);
-			void cancelTransfer(id);
-			endIncomingBatch(transfer.batchId, 'failed', reply.error);
-		}
-		return;
+	const reply = await respondToOffer(id, true);
+	if (findIn(id)?.status !== 'answering') return; // it ended meanwhile; keep that reason
+	if (reply.ok) {
+		updateIncoming(id, (t) => ({ ...t, status: 'accepted' }));
+		return startReceiving(transfer.offer);
 	}
-	updateIncoming(id, (t) => ({ ...t, status: 'accepted' }));
-	await startReceiving(transfer.offer);
+	updateIncoming(id, (t) => ({ ...t, status: 'failed', error: reply.error }));
+	recordIncoming(transfer, 'failed', reply.error);
+	if (!transfer.batchId) return;
+	closeIncoming(id);
+	void cancelTransfer(id); // so the sender isn't left waiting for this file
+	endIncomingBatch(transfer.batchId, 'failed', reply.error);
 }
-
-/**
- * The receiver creates its Peer and, once it's open, sends its peer ID with peer:ready. The
- * server passes that to the sender (peer:connect), which connects to it.
- */
 async function startReceiving(offer: TransferOffer) {
 	const id = offer.id;
 	const opening = openPeer(id);
@@ -755,49 +373,27 @@ async function startReceiving(offer: TransferOffer) {
 	try {
 		peer = await opening;
 	} catch {
-		failIncoming(id, NO_PEER_SERVER);
-		return;
+		return failIncoming(id, NO_PEER_SERVER);
 	}
-	if (peers.get(id) !== opening) return; // ended while opening
-
-	// Loaded before listening, so nothing is awaited between the sender connecting and
-	// receiveStart listening for its start message.
+	if (peers.get(id) !== opening) return;
+	// Loaded before listening, so nothing is awaited between connecting and the start message.
 	const { receiveStart, receiveChunks } = await import('./peerManager');
 	let connected = false;
-
 	peer.on('connection', async (conn) => {
-		// Only the sender of this offer gets this peer ID, and only one connection is used.
-		if (connected) {
-			conn.close();
-			return;
-		}
+		if (connected) return conn.close();
 		connected = true;
-
 		const chunks: ArrayBuffer[] = [];
-		let track: TransferredTrackMetadata;
+		let track: Meta;
 		try {
-			// Check the sender's start message against the offer, and validate the track metadata
-			// it carries.
-			const start = await receiveStart(
-				conn,
-				{ transferId: id, size: offer.file.size },
-				async () => {
-					// Nothing to set up: the chunks are kept in memory until the end message.
-				}
-			);
+			const expected = { transferId: id, size: offer.file.size };
+			const start = await receiveStart(conn, expected, async () => {});
 			track = start.track;
-			// In a batch, note which track this file is, for the popup's list.
-			const batchId = get(incomingTransfers).find((t) => t.offer.id === id)?.batchId;
+			const batchId = findIn(id)?.batchId;
+			const known = { title: track.title, artist: track.artist };
+			const at = offer.batch?.index ?? 0;
 			if (batchId && offer.batch) {
-				const index = offer.batch.index;
-				const known = { title: track.title, artist: track.artist };
-				updateIncomingBatch(batchId, (b) => ({
-					...b,
-					known: Object.assign([...b.known], { [index - b.start]: known })
-				}));
+				updateIncomingBatch(batchId, (b) => ({ ...b, known: setAt(b.known, at - b.start, known) }));
 			}
-			// Ack the start (nextOffset 0), take the chunks in order, and wait for the end message.
-			// Resolves once the file's SHA-256 matches the sender's (otherwise 'Checksum mismatch').
 			let received = 0;
 			await receiveChunks(conn, start, async (bytes) => {
 				chunks.push(bytes);
@@ -807,347 +403,191 @@ async function startReceiving(offer: TransferOffer) {
 		} catch (error) {
 			if (peers.get(id) !== opening) return;
 			const mismatch = error instanceof Error && error.message === 'Checksum mismatch';
-			failIncoming(id, mismatch ? CORRUPTED : ENDED_UNEXPECTEDLY);
-			return;
+			return failIncoming(id, mismatch ? CORRUPTED : ENDED_UNEXPECTEDLY);
 		}
-		if (peers.get(id) !== opening) return; // ended meanwhile
-
-		// Look for a copy already in the library now, so the popup can ask what to do with it.
-		// Importing checks again, in case the library changed meanwhile.
+		if (peers.get(id) !== opening) return;
 		try {
-			const { findDuplicateTrack } = await import('./library');
-			const existing = await findDuplicateTrack(track);
-			if (existing) {
-				const duplicate = {
-					title: existing.title,
-					artist: existing.artist,
-					linked: existing.source?.kind === 'linked-folder'
-				};
-				updateIncoming(id, (t) => ({ ...t, duplicate }));
-			}
+			const existing = await (await import('./library')).findDuplicateTrack(track);
+			const linked = existing?.source?.kind === 'linked-folder';
+			const duplicate = existing && { title: existing.title, artist: existing.artist, linked };
+			if (duplicate) updateIncoming(id, (t) => ({ ...t, duplicate }));
 		} catch {
 			// Not knowing just means the popup doesn't ask; importing still won't overwrite it.
 		}
 		if (peers.get(id) !== opening) return;
-
-		// The transfer is done: report it. The server answers both devices with peer:ended
-		// ('completed'), which marks it complete in endIncoming / endOutgoing.
 		receivedFiles.set(id, { audio: new Blob(chunks, { type: offer.file.type }), track });
 		const reply = await finishTransfer(id, 'completed');
-		if (!reply.ok && !get(incomingTransfers).find((t) => t.offer.id === id)?.completed) {
-			failIncoming(id, reply.error);
-		}
+		if (!reply.ok && !findIn(id)?.completed) failIncoming(id, reply.error);
 	});
-
-	const reply = await request((client, ack) =>
-		client.timeout(OFFER_TIMEOUT_MS).emit('peer:ready', { transferId: id, peerId: peer.id }, ack)
-	);
+	const reply = await request('peer:ready', { transferId: id, peerId: peer.id });
 	if (!reply.ok) failIncoming(id, reply.error);
 }
-
-/** The receiver's side of the transfer broke: show why, and report it with peer:finish. */
 function failIncoming(id: string, error: string) {
 	closePeer(id);
 	receivedFiles.delete(id);
-	const transfer = get(incomingTransfers).find((t) => t.offer.id === id);
+	const transfer = findIn(id);
 	if (transfer && !isOver(transfer) && !transfer.completed) {
 		updateIncoming(id, (t) => ({ ...t, status: 'failed', error }));
 		recordIncoming(transfer, 'failed', error);
 	}
 	void finishTransfer(id, 'failed');
 }
-
-/** Take an answered or failed offer off the screen. */
 export function closeIncoming(id: string) {
 	closePeer(id);
 	receivedFiles.delete(id);
 	incomingTransfers.update((list) => list.filter((t) => t.offer.id !== id));
 }
-
-/** Whether an accepted offer has fully arrived, checked out, and been confirmed by the server. */
 export function isReceived(transfer: IncomingTransfer): boolean {
 	return transfer.status === 'accepted' && !!transfer.completed;
 }
-
-/**
- * Stop receiving an accepted offer, or throw away one that has arrived, and close it.
- * The sender is told it was canceled.
- */
 export async function cancelIncoming(id: string) {
-	const transfer = get(incomingTransfers).find((t) => t.offer.id === id);
+	const transfer = findIn(id);
 	if (!transfer || transfer.cancelling || isOver(transfer)) return;
-	// The server is done with it once it has arrived; only this device still has the file.
 	if (transfer.completed) {
 		recordIncoming(transfer, 'discarded');
-		closeIncoming(id);
-		return;
+		return closeIncoming(id);
 	}
 	updateIncoming(id, (t) => ({ ...t, cancelling: true }));
-
-	// The server's peer:ended (handled in endIncoming) usually closes it before this returns.
 	const reply = await cancelTransfer(id);
-	const now = get(incomingTransfers).find((t) => t.offer.id === id);
-	if (!now?.cancelling) return;
+	if (!findIn(id)?.cancelling) return; // peer:ended already closed it
 	if (reply.ok) {
 		recordIncoming(transfer, 'cancelled', CANCELLED_BY_YOU);
-		closeIncoming(id);
-	} else {
-		updateIncoming(id, (t) => ({ ...t, cancelling: false }));
-		toast.error(`Couldn't cancel: ${reply.error}`);
+		return closeIncoming(id);
+	}
+	updateIncoming(id, (t) => ({ ...t, cancelling: false }));
+	toast.error(`Couldn't cancel: ${reply.error}`);
+}
+/** Ask for write access to a linked folder, while the click still counts as a user gesture. */
+async function folderAccess(location: string): Promise<{ name?: string } | null> {
+	if (location === INTERNAL_LOCATION) return {};
+	try {
+		return { name: (await IFS.requestWriteAccess(location)).name };
+	} catch (error) {
+		toast.error(errorText(error, "Couldn't open that folder."));
+		return null;
 	}
 }
-
-/**
- * Keep a track once it has fully arrived: close the popup and add it to the library under the
- * sender's track ID and metadata. The cover is read from the audio file itself. If the library
- * already has the track (`duplicate` on the transfer), `onDuplicate` says whether to keep both
- * or replace the old one. `location` is INTERNAL_LOCATION or the ID of a linked (external)
- * folder to save the file into.
- */
-export async function confirmIncoming(
-	id: string,
-	{
-		location = INTERNAL_LOCATION,
-		onDuplicate
-	}: { location?: string; onDuplicate?: DuplicateChoice } = {}
-) {
-	const transfer = get(incomingTransfers).find((t) => t.offer.id === id);
+type ConfirmOptions = { location?: string; onDuplicate?: DuplicateChoice };
+export async function confirmIncoming(id: string, options: ConfirmOptions = {}) {
+	const { location = INTERNAL_LOCATION, onDuplicate } = options;
+	const transfer = findIn(id);
 	if (!transfer || !isReceived(transfer)) return;
-
-	let folderName: string | undefined;
-	if (location !== INTERNAL_LOCATION) {
-		// Asked first, while the click still counts as a user gesture. If it's refused, the popup
-		// stays open so the track can be saved somewhere else instead.
-		try {
-			folderName = (await IFS.requestWriteAccess(location)).name;
-		} catch (error) {
-			toast.error(error instanceof Error ? error.message : "Couldn't open that folder.");
-			return;
-		}
-		if (!get(incomingTransfers).some((t) => t.offer.id === id)) return; // closed meanwhile
-	}
-
-	await saveReceived(transfer, location, folderName, transfer.duplicate ? onDuplicate : undefined);
+	const folder = await folderAccess(location);
+	if (!folder || (location !== INTERNAL_LOCATION && !findIn(id))) return; // closed meanwhile
+	await saveReceived(transfer, location, folder.name, transfer.duplicate ? onDuplicate : undefined);
 }
-
-/**
- * Add a file that arrived to the library, record how it went, and close it. Says so in a
- * notice unless `quiet` (a batch sums it up instead). Resolves with what happened to it.
- */
-async function saveReceived(
-	transfer: IncomingTransfer,
-	location: string,
-	folderName: string | undefined,
-	onDuplicate: DuplicateChoice | undefined,
-	quiet = false
-): Promise<'imported' | 'skipped' | 'failed'> {
-	const id = transfer.offer.id;
-	const received = receivedFiles.get(id);
-	closeIncoming(id);
+type SaveArgs = [location: string, folder?: string, onDuplicate?: DuplicateChoice, quiet?: boolean];
+async function saveReceived(transfer: IncomingTransfer, ...args: SaveArgs): Promise<Result> {
+	const [location, folderName, onDuplicate, quiet = false] = args;
+	const received = receivedFiles.get(transfer.offer.id);
+	closeIncoming(transfer.offer.id);
 	if (!received) {
 		recordIncoming(transfer, 'failed', 'The file is no longer available.');
 		return 'failed';
 	}
-
-	const notify = (show: () => void) => {
-		if (!quiet) show();
-	};
+	const notify = (show: () => void) => !quiet && show();
 	const { audio, track } = received;
+	const title = `"${track.title}"`;
 	try {
-		// Loaded on demand: the library code pulls in the metadata parser.
 		const { importTransferredTrack } = await import('./library');
-		const result = await importTransferredTrack(
-			new File([audio], track.fileName, { type: audio.type }),
-			track,
-			onDuplicate,
-			location
-		);
+		const file = new File([audio], track.fileName, { type: audio.type });
+		const result = await importTransferredTrack(file, track, onDuplicate, location);
 		const where = folderName ? `Saved in “${folderName}”.` : undefined;
-		const detail = (text?: string) => [text, where].filter(Boolean).join(' ') || undefined;
-		if (result === 'imported') {
-			recordIncoming(transfer, 'imported', detail(), track);
-			notify(() =>
-				toast.success(`Added "${track.title}" to your library.`, { description: where })
-			);
-		} else if (result === 'replaced') {
-			recordIncoming(transfer, 'imported', detail('Replaced the copy in your library.'), track);
-			notify(() =>
-				toast.success(`Replaced "${track.title}" in your library.`, { description: where })
-			);
-		} else if (result === 'kept-both') {
-			recordIncoming(transfer, 'imported', detail('Added as a second copy.'), track);
-			notify(() =>
-				toast.success(`Added another copy of "${track.title}" to your library.`, {
-					description: where
-				})
-			);
-		} else {
-			// A batch set to skip duplicates leaves a track that's already here alone.
+		if (result === 'already-exists') {
 			recordIncoming(transfer, quiet ? 'discarded' : 'imported', 'Already in your library.', track);
-			notify(() => toast.info(`"${track.title}" is already in your library.`));
+			notify(() => toast.info(`${title} is already in your library.`));
 			return 'skipped';
 		}
+		const [text, message] = {
+			imported: [undefined, `Added ${title} to your library.`],
+			replaced: ['Replaced the copy in your library.', `Replaced ${title} in your library.`],
+			'kept-both': ['Added as a second copy.', `Added another copy of ${title} to your library.`]
+		}[result] as [string | undefined, string];
+		const detail = [text, where].filter(Boolean).join(' ') || undefined;
+		recordIncoming(transfer, 'imported', detail, track);
+		notify(() => toast.success(message, { description: where }));
 		return 'imported';
 	} catch (error) {
-		const reason = error instanceof Error ? error.message : 'Something went wrong.';
+		const reason = errorText(error, 'Something went wrong.');
 		recordIncoming(transfer, 'failed', `Couldn't add it to your library: ${reason}`, track);
-		notify(() => toast.error(`Couldn't add "${track.title}": ${reason}`));
+		notify(() => toast.error(`Couldn't add ${title}: ${reason}`));
 		return 'failed';
 	}
 }
 
-// Batches: several tracks sent to one device together. Each file is still its own transfer
-// (offer, Peer, checksum); the batch offers them one after another and the receiver answers
-// for all of them at once.
-
-/** Whether a batch, either way, has stopped and only needs closing. */
 export function isBatchOver(batch: { status: string }): boolean {
 	return batch.status === 'done' || batch.status === 'cancelled' || batch.status === 'failed';
 }
-
-function updateOutgoingBatch(id: string, change: (batch: OutgoingBatch) => OutgoingBatch) {
-	outgoingBatch.update((batch) => (batch?.id === id ? change(batch) : batch));
-}
-
-/** Stop the batch this device is sending, if it's still going, saying why in its popup. */
-function endOutgoingBatch(status: 'done' | 'cancelled' | 'failed', error?: string) {
+function endOutgoingBatch(status: BatchEnd, error?: string) {
 	const batch = get(outgoingBatch);
 	if (!batch || isBatchOver(batch)) return;
 	toast.dismiss(batch.id);
-	// Never accepted, so there's no popup: a notice says what happened instead.
-	if (batch.status === 'offered') {
-		outgoingBatch.set(null);
-		if (status === 'failed') {
-			toast.error(error ?? ENDED_UNEXPECTEDLY, { description: `${batch.items.length} tracks` });
-		}
-		return;
-	}
-	outgoingBatch.set({ ...batch, status, error, transferId: undefined, cancelling: false });
+	const ended = { status, error, transferId: undefined, cancelling: false };
+	if (batch.status !== 'offered') return outgoingBatch.set({ ...batch, ...ended });
+	outgoingBatch.set(null);
+	const description = `${batch.items.length} tracks`;
+	if (status === 'failed') toast.error(error ?? ENDED_UNEXPECTEDLY, { description });
 }
-
-/**
- * Send several tracks to another device. The other device is asked once; once it accepts, the
- * files go one at a time and the transfer popup shows how far along they are. `unreadable` is
- * how many of the tracks the user picked couldn't be read, so they aren't in `items`.
- */
-export async function sendBatch(
-	target: OwnDevice,
-	items: OutgoingBatchItem[],
-	unreadable = 0
-): Promise<TransferReply> {
+export async function sendBatch(target: OwnDevice, items: OutgoingBatchItem[], unreadable = 0) {
+	const fail = (error: string): TransferReply => ({ ok: false, error });
 	if (items.length < 2 || items.length > MAX_BATCH_TRACKS) {
-		return { ok: false, error: `Pick between 2 and ${MAX_BATCH_TRACKS} tracks.` };
+		return fail(`Pick between 2 and ${MAX_BATCH_TRACKS} tracks.`);
 	}
 	const current = get(outgoingBatch);
-	if (current && !isBatchOver(current)) {
-		return { ok: false, error: "Wait until the tracks you're sending now are done." };
-	}
-	const batch: OutgoingBatch = {
-		id: uuidv4(),
-		target,
-		items,
-		index: 0,
-		status: 'offered',
-		doneBytes: 0,
-		sent: 0,
-		failed: 0,
-		results: [],
-		unreadable
-	};
-	outgoingBatch.set(batch);
+	const busy = "Wait until the tracks you're sending now are done.";
+	if (current && !isBatchOver(current)) return fail(busy);
+	const id = uuidv4();
+	const counts = { index: 0, doneBytes: 0, sent: 0, failed: 0, results: [] };
+	outgoingBatch.set({ id, target, items, status: 'offered', unreadable, ...counts });
 	// Up before the offer goes out, so an answer that comes back quickly can take it down.
-	toast.info(DeviceMessage, {
-		id: batch.id,
-		componentProps: {
-			before: 'Waiting for ',
-			device: target.name,
-			after: ` to accept ${items.length} tracks`
-		},
-		duration: Number.POSITIVE_INFINITY,
-		action: { label: 'Cancel', onClick: () => void cancelOutgoingBatch() }
-	});
-	const reply = await offerBatchItem(batch.id);
-	if (!reply.ok && get(outgoingBatch)?.id === batch.id) {
-		outgoingBatch.set(null);
-		toast.dismiss(batch.id);
-	}
+	const after = ` to accept ${items.length} tracks`;
+	showWaiting(id, target.name, after, () => void cancelOutgoingBatch());
+	const reply = await offerBatchItem(id);
+	if (reply.ok || get(outgoingBatch)?.id !== id) return reply;
+	outgoingBatch.set(null);
+	toast.dismiss(id);
 	return reply;
 }
-
-/** Offer the batch's current item. */
+function showWaiting(id: string, device: string, after: string, cancel: () => void) {
+	const componentProps = { before: 'Waiting for ', device, after };
+	const action = { label: 'Cancel', onClick: cancel };
+	toast.info(DeviceMessage, { id, componentProps, duration: Number.POSITIVE_INFINITY, action });
+}
 async function offerBatchItem(batchId: string): Promise<TransferReply> {
 	const batch = get(outgoingBatch);
-	if (batch?.id !== batchId || isBatchOver(batch)) {
-		return { ok: false, error: 'These tracks are no longer being sent.' };
-	}
-	const item = batch.items[batch.index];
-	const remainingBytes = batch.items.slice(batch.index).reduce((sum, i) => sum + i.file.size, 0);
-	const reply = await sendOffer(batch.target, item.file, item.data, item.song, item.label, {
-		id: batch.id,
-		index: batch.index,
-		count: batch.items.length,
-		remainingBytes,
-		// Only the first offer lists every track and its file, so the other device can show what
-		// it's accepting (and take only those files).
-		...(batch.index === 0
-			? {
-					tracks: batch.items.map(({ song, file }) => ({
-						title: (song.title || song.fileName || '').slice(0, 200),
-						artist: (song.artist || '').slice(0, 200),
-						file
-					}))
-				}
-			: {})
+	const gone: TransferReply = { ok: false, error: 'These tracks are no longer being sent.' };
+	if (batch?.id !== batchId || isBatchOver(batch)) return gone;
+	const { items, index } = batch;
+	const remainingBytes = items.slice(index).reduce((sum, i) => sum + i.file.size, 0);
+	const cut = (text: string) => text.slice(0, 200);
+	const list = (i: OutgoingBatchItem) => ({
+		title: cut(i.song.title || i.song.fileName || ''),
+		artist: cut(i.song.artist || ''),
+		file: i.file
 	});
+	const info = { id: batchId, index, count: items.length, remainingBytes };
+	const listed = index === 0 ? { tracks: items.map(list) } : {};
+	const { file, data, song, label } = items[index];
+	const reply = await sendOffer(batch.target, file, data, song, label, { ...info, ...listed });
 	if (!reply.ok) return reply;
 	const now = get(outgoingBatch);
-	if (now?.id !== batchId || isBatchOver(now)) {
-		// Stopped while the offer was on its way: withdraw it.
-		void cancelOutgoing(reply.transferId);
-		return reply;
-	}
-	updateOutgoingBatch(batchId, (b) => ({ ...b, transferId: reply.transferId }));
+	if (now?.id !== batchId || isBatchOver(now)) void cancelOutgoing(reply.transferId);
+	else updateOutgoingBatch(batchId, (b) => ({ ...b, transferId: reply.transferId }));
 	return reply;
 }
-
-/** An item of the batch this device is sending ended: move on to the next, or stop. */
-function outgoingItemEnded(offer: OutgoingOffer, reason: TransferEnded['reason']) {
-	// The batch's popup shows its items, so they don't stay in the list once they end.
+function outgoingItemEnded(offer: OutgoingOffer, reason: Reason) {
 	removeOutgoing(offer.transferId);
 	const batch = get(outgoingBatch);
 	if (!batch || batch.id !== offer.batchId || batch.transferId !== offer.transferId) return;
 	if (isBatchOver(batch)) return;
-
-	// The first file was never accepted: the offer for the whole batch was turned down,
-	// expired or dropped. Same notices as for one track.
 	if (batch.status === 'offered') {
 		outgoingBatch.set(null);
-		if (batch.cancelling) {
-			toast.dismiss(batch.id);
-			return;
-		}
+		if (batch.cancelling) return toast.dismiss(batch.id);
 		const what = `${batch.items.length} tracks`;
-		const options = { id: batch.id, duration: NOTICE_MS, action: undefined };
-		if (reason === 'expired') {
-			toast.info(DeviceMessage, {
-				...options,
-				componentProps: { device: batch.target.name, after: " didn't answer in time" },
-				description: `The offer for ${what} expired.`,
-				action: { label: 'Try again', onClick: () => void retryBatch(batch) }
-			});
-		} else if (reason === 'cancelled') {
-			toast.info(DeviceMessage, {
-				...options,
-				componentProps: { device: batch.target.name, after: ` declined ${what}` }
-			});
-		} else {
-			toast.error(ENDED_UNEXPECTEDLY, { ...options, description: what });
-		}
-		return;
+		const retry = () => void retryBatch(batch);
+		return notifyUnanswered(batch.id, batch.target.name, [what, what, what], reason, retry);
 	}
-
 	if (reason === 'completed' || (reason === 'failed' && !batch.cancelling)) {
-		// A file that failed is left out; the rest still go.
 		nextBatchItem(batch, reason === 'completed' ? 'sent' : 'failed');
 	} else if (reason === 'cancelled' || batch.cancelling) {
 		endOutgoingBatch('cancelled', batch.cancelling ? CANCELLED_BY_YOU : CANCELLED_BY_RECEIVER);
@@ -1155,356 +595,177 @@ function outgoingItemEnded(offer: OutgoingOffer, reason: TransferEnded['reason']
 		endOutgoingBatch('failed', ENDED_UNEXPECTEDLY);
 	}
 }
-
 function nextBatchItem(batch: OutgoingBatch, outcome: 'sent' | 'failed') {
-	const finished: OutgoingBatch = {
-		...batch,
-		transferId: undefined,
-		doneBytes: batch.doneBytes + batch.items[batch.index].file.size,
-		sent: batch.sent + (outcome === 'sent' ? 1 : 0),
-		failed: batch.failed + (outcome === 'failed' ? 1 : 0),
-		results: Object.assign([...batch.results], { [batch.index]: outcome })
-	};
+	const { index, items } = batch;
+	const doneBytes = batch.doneBytes + items[index].file.size;
+	const sent = batch.sent + (outcome === 'sent' ? 1 : 0);
+	const failed = batch.failed + (outcome === 'failed' ? 1 : 0);
+	const results = setAt(batch.results, index, outcome);
+	const finished = { ...batch, transferId: undefined, doneBytes, sent, failed, results };
 	if (batch.cancelling) {
 		outgoingBatch.set(finished);
-		endOutgoingBatch('cancelled', CANCELLED_BY_YOU);
-		return;
+		return endOutgoingBatch('cancelled', CANCELLED_BY_YOU);
 	}
-	if (batch.index + 1 >= batch.items.length) {
-		outgoingBatch.set({ ...finished, status: 'done' });
-		return;
-	}
-	outgoingBatch.set({ ...finished, index: batch.index + 1 });
-	void offerBatchItem(batch.id).then((reply) => {
-		if (!reply.ok) endOutgoingBatch('failed', reply.error);
-	});
+	if (index + 1 >= items.length) return outgoingBatch.set({ ...finished, status: 'done' });
+	outgoingBatch.set({ ...finished, index: index + 1 });
+	void offerBatchItem(batch.id).then((r) => r.ok || endOutgoingBatch('failed', r.error));
 }
-
 async function retryBatch(batch: OutgoingBatch) {
 	const reply = await sendBatch(batch.target, batch.items, batch.unreadable);
 	if (!reply.ok) toast.error(reply.error);
 }
-
-/**
- * Stop the batch this device is sending: withdraw the file on offer or being sent, and send
- * no more. Files already sent stay on the other device.
- */
 export async function cancelOutgoingBatch() {
 	const batch = get(outgoingBatch);
 	if (!batch || isBatchOver(batch) || batch.cancelling) return;
+	const stop = ({ status, id }: OutgoingBatch) => {
+		if (status !== 'offered') return endOutgoingBatch('cancelled', CANCELLED_BY_YOU);
+		outgoingBatch.set(null);
+		toast.dismiss(id);
+	};
 	const id = batch.transferId;
-	// Between two files, or the first offer is on its way (offerBatchItem withdraws it).
-	if (!id) {
-		if (batch.status === 'offered') {
-			outgoingBatch.set(null);
-			toast.dismiss(batch.id);
-		} else {
-			endOutgoingBatch('cancelled', CANCELLED_BY_YOU);
-		}
-		return;
-	}
+	if (!id) return stop(batch); // between files, or the first offer is on its way
 	updateOutgoingBatch(batch.id, (b) => ({ ...b, cancelling: true }));
 	await cancelOutgoing(id);
-
-	// The server's peer:ended usually ends the batch first (in outgoingItemEnded). If
-	// cancelOutgoing finished without it, end it here.
 	const now = get(outgoingBatch);
 	if (now?.id !== batch.id || !now.cancelling || now.transferId !== id) return;
-	const offer = get(outgoingOffers).find((o) => o.transferId === id);
-	if (offer && !offer.cancelling) {
-		updateOutgoingBatch(batch.id, (b) => ({ ...b, cancelling: false })); // couldn't cancel
-	} else if (!offer) {
-		if (now.status === 'offered') {
-			outgoingBatch.set(null);
-			toast.dismiss(now.id);
-		} else {
-			endOutgoingBatch('cancelled', CANCELLED_BY_YOU);
-		}
-	}
+	const offer = findOut(id);
+	if (!offer) stop(now);
+	else if (!offer.cancelling) updateOutgoingBatch(batch.id, (b) => ({ ...b, cancelling: false }));
 }
-
-/** Take the batch this device sent off the screen once it has ended. */
 export function closeOutgoingBatch() {
 	const batch = get(outgoingBatch);
 	if (batch && isBatchOver(batch)) outgoingBatch.set(null);
 }
-
-function updateIncomingBatch(id: string, change: (batch: IncomingBatch) => IncomingBatch) {
-	incomingBatches.update((list) => list.map((b) => (b.id === id ? change(b) : b)));
-}
-
-function findIncomingBatch(id: string) {
-	return get(incomingBatches).find((b) => b.id === id);
-}
-
-/** Waiting for the next file of a batch, by batch ID (see NEXT_FILE_TIMEOUT_MS). */
-const nextFileTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
 function clearNextFileTimer(batchId: string) {
 	clearTimeout(nextFileTimers.get(batchId));
 	nextFileTimers.delete(batchId);
 }
-
 function waitForNextFile(batchId: string) {
 	clearNextFileTimer(batchId);
-	const batch = findIncomingBatch(batchId);
+	const batch = findBatchIn(batchId);
 	if (batch?.status !== 'receiving' || batch.settled >= batch.count) return;
-	nextFileTimers.set(
-		batchId,
-		setTimeout(() => {
-			nextFileTimers.delete(batchId);
-			const now = findIncomingBatch(batchId);
-			if (now?.status === 'receiving' && !now.transferId) {
-				endIncomingBatch(batchId, 'failed', STOPPED_SENDING);
-			}
-		}, NEXT_FILE_TIMEOUT_MS)
-	);
+	const timer = setTimeout(() => {
+		nextFileTimers.delete(batchId);
+		const now = findBatchIn(batchId);
+		const stalled = now?.status === 'receiving' && !now.transferId;
+		if (stalled) endIncomingBatch(batchId, 'failed', STOPPED_SENDING);
+	}, NEXT_FILE_TIMEOUT_MS);
+	nextFileTimers.set(batchId, timer);
 }
-
-/** Stop a batch another device is sending to this one, if it's still going, saying why. */
-function endIncomingBatch(id: string, status: 'done' | 'cancelled' | 'failed', error?: string) {
-	const batch = findIncomingBatch(id);
+function endIncomingBatch(id: string, status: BatchEnd, error?: string) {
+	const batch = findBatchIn(id);
 	if (!batch || isBatchOver(batch)) return;
 	clearNextFileTimer(id);
-	updateIncomingBatch(id, (b) => ({
-		...b,
-		status,
-		error,
-		transferId: undefined,
-		cancelling: false
-	}));
+	const ended = { status, error, transferId: undefined, cancelling: false };
+	updateIncomingBatch(id, (b) => ({ ...b, ...ended }));
 }
-
-/**
- * An offer that's part of a batch arrived. The batch's first file asks the user (for all of
- * them); once they've accepted, the rest are accepted here as they come.
- */
 function receiveBatchOffer(offer: TransferOffer, info: TransferBatch) {
 	const transfer: IncomingTransfer = { offer, status: 'pending', received: 0, batchId: info.id };
-	const batch = findIncomingBatch(info.id);
+	const batch = findBatchIn(info.id);
 	if (!batch) {
-		incomingBatches.update((list) => [
-			...list,
-			{
-				id: info.id,
-				sender: offer.sender,
-				count: info.count - info.index,
-				size: info.remainingBytes,
-				tracks: info.tracks?.slice(info.index),
-				known: [],
-				start: info.index,
-				position: 0,
-				status: 'pending',
-				transferId: offer.id,
-				location: INTERNAL_LOCATION,
-				onDuplicate: 'skip',
-				settled: 0,
-				doneBytes: 0,
-				imported: 0,
-				skipped: 0,
-				failed: 0,
-				results: []
-			}
-		]);
-		incomingTransfers.update((list) => [...list, transfer]);
-		return;
+		const counts = { settled: 0, doneBytes: 0, imported: 0, skipped: 0, failed: 0 };
+		const place = { known: [], start: info.index, position: 0, transferId: offer.id, results: [] };
+		const save = { location: INTERNAL_LOCATION, onDuplicate: 'skip' as const };
+		const list = { count: info.count - info.index, tracks: info.tracks?.slice(info.index) };
+		const base = { id: info.id, sender: offer.sender, size: info.remainingBytes, ...list };
+		const created: IncomingBatch = { ...base, ...place, ...save, ...counts, status: 'pending' };
+		incomingBatches.update((all) => [...all, created]);
+		return incomingTransfers.update((all) => [...all, transfer]);
 	}
-	// The file the sender listed at this place: it must be the one offered.
 	const listed = batch.tracks?.[info.index - batch.start]?.file;
+	const { name, size, type } = offer.file;
 	const unlisted =
-		!!batch.tracks &&
-		(!listed ||
-			listed.name !== offer.file.name ||
-			listed.size !== offer.file.size ||
-			listed.type !== offer.file.type);
-	if (
-		batch.sender.id !== offer.sender.id ||
-		batch.status !== 'receiving' ||
-		batch.transferId ||
-		batch.cancelling ||
-		unlisted
-	) {
-		// The batch was stopped here, a file is already arriving, or this isn't a file the user
-		// accepted: turning it down stops the sender too.
-		void respondToOffer(offer.id, false);
-		return;
+		!!batch.tracks && (listed?.name !== name || listed?.size !== size || listed?.type !== type);
+	const busy = batch.status !== 'receiving' || batch.transferId || batch.cancelling;
+	if (batch.sender.id !== offer.sender.id || busy || unlisted) {
+		return void respondToOffer(offer.id, false); // this stops the sender too
 	}
 	clearNextFileTimer(batch.id);
-	updateIncomingBatch(batch.id, (b) => ({
-		...b,
-		transferId: offer.id,
-		position: info.index - b.start
-	}));
-	incomingTransfers.update((list) => [...list, transfer]);
+	const position = info.index - batch.start;
+	updateIncomingBatch(batch.id, (b) => ({ ...b, transferId: offer.id, position }));
+	incomingTransfers.update((all) => [...all, transfer]);
 	void answerOffer(offer.id, true);
 }
-
-/**
- * Accept every file of a batch. Each is added to the library as it arrives: saved to
- * `location` (INTERNAL_LOCATION or a linked folder's ID), and a track the library already has
- * is skipped, kept as a second copy or replaced, as `onDuplicate` says.
- */
-export async function acceptBatch(
-	id: string,
-	{
-		location = INTERNAL_LOCATION,
-		onDuplicate = 'skip'
-	}: { location?: string; onDuplicate?: BatchDuplicateChoice } = {}
-) {
-	const batch = findIncomingBatch(id);
+type AcceptOptions = { location?: string; onDuplicate?: BatchDuplicateChoice };
+export async function acceptBatch(id: string, options: AcceptOptions = {}) {
+	const { location = INTERNAL_LOCATION, onDuplicate = 'skip' } = options;
+	const batch = findBatchIn(id);
 	if (batch?.status !== 'pending' || !batch.transferId) return;
 	updateIncomingBatch(id, (b) => ({ ...b, status: 'answering' }));
-
-	let folderName: string | undefined;
-	if (location !== INTERNAL_LOCATION) {
-		// Asked first, while the click still counts as a user gesture. If it's refused, the
-		// popup asks again so another place can be picked.
-		try {
-			folderName = (await IFS.requestWriteAccess(location)).name;
-		} catch (error) {
-			toast.error(error instanceof Error ? error.message : "Couldn't open that folder.");
-			updateIncomingBatch(id, (b) => (b.status === 'answering' ? { ...b, status: 'pending' } : b));
-			return;
-		}
-	}
-	const now = findIncomingBatch(id);
+	const folder = await folderAccess(location);
+	const back = (b: IncomingBatch) => (b.status === 'answering' ? 'pending' : b.status);
+	if (!folder) return updateIncomingBatch(id, (b) => ({ ...b, status: back(b) }));
+	const now = findBatchIn(id);
 	if (now?.status !== 'answering' || !now.transferId) return; // ended meanwhile
-	updateIncomingBatch(id, (b) => ({
-		...b,
-		status: 'receiving',
-		location,
-		folderName,
-		onDuplicate
-	}));
+	const settings = { location, folderName: folder.name, onDuplicate };
+	updateIncomingBatch(id, (b) => ({ ...b, status: 'receiving', ...settings }));
 	await answerOffer(now.transferId, true);
 }
-
-/** Turn down a whole batch. */
 export async function declineBatch(id: string) {
-	const batch = findIncomingBatch(id);
+	const batch = findBatchIn(id);
 	if (batch?.status !== 'pending' || !batch.transferId) return;
 	incomingBatches.update((list) => list.filter((b) => b.id !== id));
 	await answerOffer(batch.transferId, false);
 }
-
-/** A file of a batch to this device ended: add it to the library if it arrived, then wait for the next. */
-function incomingItemEnded(batchId: string, id: string, reason: TransferEnded['reason']) {
-	const batch = findIncomingBatch(batchId);
-	const transfer = get(incomingTransfers).find((t) => t.offer.id === id);
-	if (!batch || batch.transferId !== id || isBatchOver(batch)) {
-		closeIncoming(id);
-		return;
-	}
-
-	// Never accepted: the offer for the whole batch was withdrawn, expired or dropped.
+function incomingItemEnded(batchId: string, id: string, reason: Reason) {
+	const batch = findBatchIn(batchId);
+	const transfer = findIn(id);
+	if (!batch || batch.transferId !== id || isBatchOver(batch)) return closeIncoming(id);
 	if (batch.status === 'pending' || batch.status === 'answering') {
 		closeIncoming(id);
-		if (reason === 'expired') {
-			incomingBatches.update((list) => list.filter((b) => b.id !== batchId));
-			toast.info(DeviceMessage, {
-				componentProps: { before: 'The offer from ', device: batch.sender.name, after: ' expired' },
-				description: `${batch.count} tracks`,
-				duration: NOTICE_MS
-			});
-		} else if (reason === 'cancelled') {
-			endIncomingBatch(batchId, 'cancelled', CANCELLED_BY_SENDER);
-		} else {
-			endIncomingBatch(batchId, 'failed', ENDED_UNEXPECTEDLY);
-		}
-		return;
+		if (reason === 'cancelled') return endIncomingBatch(batchId, 'cancelled', CANCELLED_BY_SENDER);
+		if (reason !== 'expired') return endIncomingBatch(batchId, 'failed', ENDED_UNEXPECTEDLY);
+		incomingBatches.update((list) => list.filter((b) => b.id !== batchId));
+		return notifyExpired(batch.sender.name, `${batch.count} tracks`);
 	}
-
-	updateIncomingBatch(batchId, (b) => ({
-		...b,
-		transferId: undefined,
-		settled: b.settled + 1,
-		doneBytes: b.doneBytes + (transfer?.offer.file.size ?? 0)
-	}));
-
-	const position = batch.position;
+	const bytes = transfer?.offer.file.size ?? 0;
+	const settle = (b: IncomingBatch) => ({ settled: b.settled + 1, doneBytes: b.doneBytes + bytes });
+	updateIncomingBatch(batchId, (b) => ({ ...b, ...settle(b), transferId: undefined }));
 	if (transfer && isReceived(transfer)) {
-		void addBatchItem(batchId, transfer, position);
+		void addBatchItem(batchId, transfer, batch.position);
 	} else {
 		closeIncoming(id);
 		if (reason === 'cancelled') {
-			endIncomingBatch(
-				batchId,
-				'cancelled',
-				batch.cancelling ? CANCELLED_BY_YOU : CANCELLED_BY_SENDER
-			);
-			return;
+			const error = batch.cancelling ? CANCELLED_BY_YOU : CANCELLED_BY_SENDER;
+			return endIncomingBatch(batchId, 'cancelled', error);
 		}
 		if (reason !== 'completed' && reason !== 'failed') {
-			endIncomingBatch(batchId, 'failed', ENDED_UNEXPECTEDLY);
-			return;
+			return endIncomingBatch(batchId, 'failed', ENDED_UNEXPECTEDLY);
 		}
-		// This file didn't make it; the sender goes on with the next.
-		countBatchResult(batchId, 'failed', position);
+		countBatchResult(batchId, 'failed', batch.position); // the sender goes on with the next
 	}
 	waitForNextFile(batchId);
 }
-
-async function addBatchItem(batchId: string, transfer: IncomingTransfer, position: number) {
-	const batch = findIncomingBatch(batchId);
-	if (!batch) {
-		closeIncoming(transfer.offer.id);
-		return;
-	}
+async function addBatchItem(batchId: string, transfer: IncomingTransfer, at: number) {
+	const batch = findBatchIn(batchId);
+	if (!batch) return closeIncoming(transfer.offer.id);
 	const onDuplicate = batch.onDuplicate === 'skip' ? undefined : batch.onDuplicate;
 	const result = await saveReceived(transfer, batch.location, batch.folderName, onDuplicate, true);
-	countBatchResult(batchId, result, position);
+	countBatchResult(batchId, result, at);
 }
-
-function countBatchResult(
-	batchId: string,
-	result: 'imported' | 'skipped' | 'failed',
-	position: number
-) {
-	updateIncomingBatch(batchId, (b) => ({
-		...b,
-		[result]: b[result] + 1,
-		results: Object.assign([...b.results], { [position]: result })
-	}));
-	const batch = findIncomingBatch(batchId);
-	if (
-		batch?.status === 'receiving' &&
-		batch.imported + batch.skipped + batch.failed >= batch.count
-	) {
-		endIncomingBatch(batchId, 'done');
-	}
+function countBatchResult(batchId: string, result: Result, at: number) {
+	const count = (b: IncomingBatch) => ({ ...b, [result]: b[result] + 1 });
+	updateIncomingBatch(batchId, (b) => ({ ...count(b), results: setAt(b.results, at, result) }));
+	const b = findBatchIn(batchId);
+	const all = !!b && b.imported + b.skipped + b.failed >= b.count;
+	if (b?.status === 'receiving' && all) endIncomingBatch(batchId, 'done');
 }
-
-/**
- * Stop a batch another device is sending to this one. Tracks already added stay in the
- * library; the sender is told it was canceled.
- */
 export async function cancelIncomingBatch(id: string) {
-	const batch = findIncomingBatch(id);
+	const batch = findBatchIn(id);
 	if (batch?.status !== 'receiving' || batch.cancelling) return;
 	const current = batch.transferId;
-	// Between two files: the next offer is turned down when it comes (see receiveBatchOffer).
-	if (!current) {
-		endIncomingBatch(id, 'cancelled', CANCELLED_BY_YOU);
-		return;
-	}
+	if (!current) return endIncomingBatch(id, 'cancelled', CANCELLED_BY_YOU);
 	updateIncomingBatch(id, (b) => ({ ...b, cancelling: true }));
 	await cancelIncoming(current);
-
-	// The server's peer:ended usually ends the batch first (in incomingItemEnded). If
-	// cancelIncoming finished without it, end it here.
-	const now = findIncomingBatch(id);
+	const now = findBatchIn(id);
 	if (!now?.cancelling || now.transferId !== current) return;
-	const transfer = get(incomingTransfers).find((t) => t.offer.id === current);
+	const transfer = findIn(current);
 	if (!transfer) endIncomingBatch(id, 'cancelled', CANCELLED_BY_YOU);
 	else if (!transfer.cancelling) updateIncomingBatch(id, (b) => ({ ...b, cancelling: false }));
 }
-
-/** Take a batch sent to this device off the screen once it has ended. */
 export function closeIncomingBatch(id: string) {
-	const batch = findIncomingBatch(id);
-	if (batch && isBatchOver(batch)) {
-		incomingBatches.update((list) => list.filter((b) => b.id !== id));
-	}
+	const batch = findBatchIn(id);
+	if (batch && isBatchOver(batch)) incomingBatches.update((l) => l.filter((b) => b.id !== id));
 }
 
 export function formatSize(bytes: number): string {
@@ -1514,138 +775,58 @@ export function formatSize(bytes: number): string {
 }
 
 type Ack = (err: Error | null, reply: TransferReply) => void;
-
-/** Emit an event the server answers, giving up after OFFER_TIMEOUT_MS. */
-function request(send: (client: MapleSocket, ack: Ack) => void): Promise<TransferReply> {
+type Requests = 'peer:offer' | 'peer:respond' | 'peer:cancel' | 'peer:ready' | 'peer:finish';
+function request<E extends Requests>(event: E, payload: Parameters<PeerClientEvents[E]>[0]) {
 	const client = socket;
-	if (!client?.connected) {
-		return Promise.resolve({ ok: false, error: 'Not connected.' });
-	}
-	return new Promise((resolve) =>
-		send(client, (err, reply) =>
-			resolve(err ? { ok: false, error: 'The server did not respond.' } : reply)
-		)
+	const offline: TransferReply = { ok: false, error: 'Not connected.' };
+	if (!client?.connected) return Promise.resolve(offline);
+	const timed = client.timeout(OFFER_TIMEOUT_MS) as unknown as { emit(...args: unknown[]): void };
+	const failed: TransferReply = { ok: false, error: 'The server did not respond.' };
+	return new Promise<TransferReply>((resolve) =>
+		timed.emit(event, payload, ((err, reply) => resolve(err ? failed : reply)) satisfies Ack)
 	);
 }
-
-/**
- * Offer a track's file (`data`, described by `file`) to another of this account's devices,
- * called `label` in notices. `data` and the track's metadata are kept with the offer and sent
- * once it's accepted. On success the offer is tracked in `outgoingOffers` and a "waiting"
- * notice stays up until the other device answers. On failure the caller decides how to show
- * the error.
- */
-export async function sendOffer(
-	target: OwnDevice,
-	file: TransferFile,
-	data: Blob,
-	song: Song,
-	label = file.name,
-	batch?: TransferBatch
-): Promise<TransferReply> {
-	// Send plain metadata without the cover Blob or this device's file location.
-	const track: TransferredTrackMetadata = JSON.parse(
-		JSON.stringify(song, (key, value) => (key === 'image' || key === 'source' ? undefined : value))
-	);
-
-	const reply = await request((client, ack) =>
-		client
-			.timeout(OFFER_TIMEOUT_MS)
-			.emit('peer:offer', { targetDeviceId: target.id, file, ...(batch ? { batch } : {}) }, ack)
-	);
+type OfferArgs = [OwnDevice, TransferFile, Blob, Song, label?: string, batch?: TransferBatch];
+export async function sendOffer(...[target, file, data, song, label, batch]: OfferArgs) {
+	label ??= file.name;
+	const strip = (key: string, value: unknown) =>
+		['image', 'source'].includes(key) ? undefined : value;
+	const track: Meta = JSON.parse(JSON.stringify(song, strip));
+	const payload = { targetDeviceId: target.id, file, ...(batch ? { batch } : {}) };
+	const reply = await request('peer:offer', payload);
 	if (!reply.ok) return reply;
-
 	const { transferId } = reply;
-	outgoingOffers.update((offers) => [
-		...offers,
-		{ transferId, target, file, data, track, label, status: 'pending', sent: 0, batchId: batch?.id }
-	]);
-	// A batch shows one notice for all its files (see sendBatch).
-	if (batch) return reply;
-	// Stays up until the other device answers. peer:decision then swaps it for the transfer
-	// popup, or endOutgoing replaces it (same id) if the offer is declined, expires or drops.
-	toast.info(DeviceMessage, {
-		id: transferId,
-		componentProps: { before: 'Waiting for ', device: target.name, after: ` to accept "${label}"` },
-		duration: Number.POSITIVE_INFINITY,
-		action: { label: 'Cancel', onClick: () => void cancelOutgoing(transferId) }
-	});
+	const offer = { transferId, target, file, data, track, label, sent: 0, batchId: batch?.id };
+	outgoingOffers.update((list) => [...list, { ...offer, status: 'pending' }]);
+	const cancel = () => void cancelOutgoing(transferId);
+	if (!batch) showWaiting(transferId, target.name, ` to accept "${label}"`, cancel);
 	return reply;
 }
-
-/**
- * Withdraw an offer this device sent, before or after it was accepted.
- * The other device is told it was canceled.
- */
 export async function cancelOutgoing(transferId: string) {
-	const offer = get(outgoingOffers).find((o) => o.transferId === transferId);
+	const offer = findOut(transferId);
 	if (!offer || offer.cancelling || isOver(offer)) return;
-	// Already delivered: the server has nothing left to cancel.
-	if (offer.completed) {
-		removeOutgoing(transferId);
-		return;
-	}
+	if (offer.completed) return removeOutgoing(transferId); // nothing left to cancel
 	updateOutgoing(transferId, (o) => ({ ...o, cancelling: true }));
-
-	// The server's peer:ended (handled in endOutgoing) usually removes it before this returns.
 	const reply = await cancelTransfer(transferId);
-	const now = get(outgoingOffers).find((o) => o.transferId === transferId);
-	if (!now?.cancelling) return;
+	if (!findOut(transferId)?.cancelling) return; // peer:ended already removed it
 	if (reply.ok) {
 		recordOutgoing(offer, 'cancelled', CANCELLED_BY_YOU);
 		removeOutgoing(transferId);
-		toast.dismiss(transferId);
-	} else {
-		updateOutgoing(transferId, (o) => ({ ...o, cancelling: false }));
-		toast.error(`Couldn't cancel: ${reply.error}`);
+		return toast.dismiss(transferId);
 	}
+	updateOutgoing(transferId, (o) => ({ ...o, cancelling: false }));
+	toast.error(`Couldn't cancel: ${reply.error}`);
 }
-
-/** Whether the receiver reported an accepted offer complete (it checked the whole file). */
-export function isSent(offer: OutgoingOffer): boolean {
-	return offer.status === 'accepted' && !!offer.completed;
-}
-
-/**
- * Take a sent or ended offer off the screen.
- * Placeholder: once the file transfer exists, finishing should also tell the server.
- */
+export const isSent = (offer: OutgoingOffer) => offer.status === 'accepted' && !!offer.completed;
 export function closeOutgoing(transferId: string) {
-	const offer = get(outgoingOffers).find((o) => o.transferId === transferId);
+	const offer = findOut(transferId);
 	if (offer && (isOver(offer) || isSent(offer))) removeOutgoing(transferId);
 }
-
-/** Tell the server to end a transfer. If it already ended there's nothing left to do. */
-function cancelTransfer(transferId: string): Promise<TransferReply> {
-	return request((client, ack) =>
-		client.timeout(OFFER_TIMEOUT_MS).emit('peer:cancel', { transferId }, ack)
-	);
-}
-
-/**
- * The receiver tells the server the transfer is done (peer:finish), and how it went. The server
- * then ends it for both devices with peer:ended.
- */
-export function finishTransfer(
-	transferId: string,
-	outcome: 'completed' | 'failed'
-): Promise<TransferReply> {
-	return request((client, ack) =>
-		client.timeout(OFFER_TIMEOUT_MS).emit('peer:finish', { transferId, outcome }, ack)
-	);
-}
-
-/** Answer an offer another device sent to this one. */
-export function respondToOffer(transferId: string, accepted: boolean): Promise<TransferReply> {
-	return request((client, ack) =>
-		client.timeout(OFFER_TIMEOUT_MS).emit('peer:respond', { transferId, accepted }, ack)
-	);
-}
-
-/**
- * Rename this browser. The server only lets a socket rename its own device,
- * so other devices have to be renamed from themselves.
- */
+const cancelTransfer = (transferId: string) => request('peer:cancel', { transferId });
+export const finishTransfer = (transferId: string, outcome: 'completed' | 'failed') =>
+	request('peer:finish', { transferId, outcome });
+export const respondToOffer = (transferId: string, accepted: boolean) =>
+	request('peer:respond', { transferId, accepted });
 export function renameSelf(name: string) {
 	const trimmed = name.trim();
 	const id = get(selfId);
