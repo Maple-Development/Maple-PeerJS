@@ -173,12 +173,13 @@
 			: 0
 	);
 	let batchOutSize = $derived(batchOut?.items.reduce((sum, i) => sum + i.file.size, 0) ?? 0);
-	let batchOutBytes = $derived(
-		batchOut
-			? batchOut.doneBytes +
-					($outgoingOffers.find((o) => o.transferId === batchOut.transferId)?.sent ?? 0)
-			: 0
+	// The file being sent now in the batch, if its offer has gone out.
+	let batchOutCurrent = $derived(
+		batchOut?.transferId
+			? $outgoingOffers.find((o) => o.transferId === batchOut.transferId)
+			: undefined
 	);
+	let batchOutBytes = $derived(batchOut ? batchOut.doneBytes + (batchOutCurrent?.sent ?? 0) : 0);
 
 	function batchHeadline(status: string, receiving: boolean) {
 		switch (status) {
@@ -329,8 +330,29 @@
 			status: songFiles?.[i] === null ? 'unreadable' : undefined
 		}))
 	);
+	// The file arriving now in the batch being received, if any.
+	let batchInCurrent = $derived(
+		batchIn?.transferId
+			? $incomingTransfers.find((t) => t.offer.id === batchIn.transferId)
+			: undefined
+	);
+	// The sender lists every track with its first offer. If that list didn't come (e.g. this tab
+	// only heard of the batch partway through), each track is filled in as its file starts
+	// arriving.
+	let batchInTracks: BatchTrackRow[] | undefined = $derived(
+		batchIn &&
+			(batchIn.tracks ??
+				Array.from(
+					{ length: batchIn.count },
+					(_, i): BatchTrackRow =>
+						batchIn.known[i] ??
+						(i === batchIn.position && batchInCurrent
+							? { title: batchInCurrent.offer.file.name }
+							: { title: `Track ${i + 1}` })
+				))
+	);
 	let batchInRows: BatchTrackRow[] | undefined = $derived(
-		batchIn?.tracks?.map((track, i) => {
+		batchInTracks?.map((track, i) => {
 			const result = batchIn.results[i];
 			const status =
 				result === 'imported'
@@ -595,10 +617,11 @@
 				</div>
 			{:else if batch.status === 'receiving'}
 				{@const arriving = batch.settled < batch.count}
-				<div class="flex flex-col gap-2">
-					<LinearProgress percent={batch.size > 0 ? (batchInBytes / batch.size) * 100 : 0} />
+				{@const file = batchInCurrent}
+				<!-- Overall: every file in the batch. -->
+				<div class="flex flex-col gap-2" role="group" aria-label="Overall progress">
 					<div class="text-on-surface-variant flex justify-between gap-3 text-xs">
-						<span
+						<span class="min-w-0 truncate"
 							>{#if arriving}<DeviceMessage
 									before="Receiving {batch.settled + 1} of {batch.count} from "
 									device={batch.sender.name}
@@ -608,6 +631,31 @@
 						<span class="flex-shrink-0">{formatSize(batchInBytes)} of {formatSize(batch.size)}</span
 						>
 					</div>
+					<LinearProgress percent={batch.size > 0 ? (batchInBytes / batch.size) * 100 : 0} />
+				</div>
+				<!-- The track arriving now. -->
+				<div class="flex flex-col gap-2" role="group" aria-label="Current track">
+					<div class="text-on-surface-variant flex justify-between gap-3 text-xs">
+						{#if file}
+							{@const title = batchInTracks?.[batch.position]?.title ?? file.offer.file.name}
+							<span class="text-on-surface min-w-0 truncate font-semibold" {title}>{title}</span>
+							<span class="flex-shrink-0"
+								>{formatSize(file.received)} of {formatSize(file.offer.file.size)}</span
+							>
+						{:else}
+							<span>{arriving ? 'Waiting for the next track…' : 'All tracks received.'}</span>
+						{/if}
+					</div>
+					<LinearProgress
+						height={3}
+						percent={file
+							? file.offer.file.size > 0
+								? (file.received / file.offer.file.size) * 100
+								: 0
+							: arriving
+								? 0
+								: 100}
+					/>
 				</div>
 			{/if}
 
@@ -639,10 +687,11 @@
 
 			{#if batch.status === 'sending'}
 				{@const item = batch.items[batch.index]}
-				<div class="flex flex-col gap-2">
-					<LinearProgress percent={batchOutSize > 0 ? (batchOutBytes / batchOutSize) * 100 : 0} />
+				{@const sent = batchOutCurrent?.sent ?? 0}
+				<!-- Overall: every file in the batch. -->
+				<div class="flex flex-col gap-2" role="group" aria-label="Overall progress">
 					<div class="text-on-surface-variant flex justify-between gap-3 text-xs">
-						<span class="min-w-0 truncate" title={item?.label}
+						<span class="min-w-0 truncate"
 							><DeviceMessage
 								before="Sending {batch.index + 1} of {batch.items.length} to "
 								device={batch.target.name}
@@ -653,7 +702,27 @@
 							>{formatSize(batchOutBytes)} of {formatSize(batchOutSize)}</span
 						>
 					</div>
+					<LinearProgress percent={batchOutSize > 0 ? (batchOutBytes / batchOutSize) * 100 : 0} />
 				</div>
+				<!-- The track being sent now. -->
+				{#if item}
+					<div class="flex flex-col gap-2" role="group" aria-label="Current track">
+						<div class="text-on-surface-variant flex justify-between gap-3 text-xs">
+							<span class="text-on-surface min-w-0 truncate font-semibold" title={item.label}
+								>{item.label || 'Untitled'}</span
+							>
+							<span class="flex-shrink-0"
+								>{batchOutCurrent?.status === 'accepted'
+									? `${formatSize(sent)} of ${formatSize(item.file.size)}`
+									: 'Starting…'}</span
+							>
+						</div>
+						<LinearProgress
+							height={3}
+							percent={item.file.size > 0 ? (sent / item.file.size) * 100 : 0}
+						/>
+					</div>
+				{/if}
 			{/if}
 
 			{#if summary}
@@ -716,9 +785,8 @@
 					<p class="text-on-surface-variant text-sm">
 						You already have <span class="text-on-surface font-semibold"
 							>{shown.duplicate.title}</span
-						>{shown.duplicate.artist ? ` by ${shown.duplicate.artist}` : ''}. Keep both, or
-						replace the one you have? Replacing keeps its place in your playlists{shown.duplicate
-							.linked
+						>{shown.duplicate.artist ? ` by ${shown.duplicate.artist}` : ''}. Keep both, or replace
+						the one you have? Replacing keeps its place in your playlists{shown.duplicate.linked
 							? ', and removes the old one from your library but not from its linked folder'
 							: ''}.
 					</p>

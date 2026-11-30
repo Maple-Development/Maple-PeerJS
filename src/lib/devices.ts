@@ -179,6 +179,11 @@ export interface IncomingBatch {
 	 * the batch partway through (only the first offer carries the list).
 	 */
 	tracks?: TransferBatchTrack[];
+	/**
+	 * The tracks of files that have started arriving, from their start messages, by their place
+	 * in the batch. Fills in the list when `tracks` is missing.
+	 */
+	known: (TransferBatchTrack | undefined)[];
 	/** The batch index of this device's first file, which `tracks` and `results` count from. */
 	start: number;
 	/** Where the file on offer or arriving now is in `tracks`. */
@@ -780,6 +785,16 @@ async function startReceiving(offer: TransferOffer) {
 				}
 			);
 			track = start.track;
+			// In a batch, note which track this file is, for the popup's list.
+			const batchId = get(incomingTransfers).find((t) => t.offer.id === id)?.batchId;
+			if (batchId && offer.batch) {
+				const index = offer.batch.index;
+				const known = { title: track.title, artist: track.artist };
+				updateIncomingBatch(batchId, (b) => ({
+					...b,
+					known: Object.assign([...b.known], { [index - b.start]: known })
+				}));
+			}
 			// Ack the start (nextOffset 0), take the chunks in order, and wait for the end message.
 			// Resolves once the file's SHA-256 matches the sender's (otherwise 'Checksum mismatch').
 			let received = 0;
@@ -1273,6 +1288,7 @@ function receiveBatchOffer(offer: TransferOffer, info: TransferBatch) {
 				count: info.count - info.index,
 				size: info.size,
 				tracks: info.tracks?.slice(info.index),
+				known: [],
 				start: info.index,
 				position: 0,
 				status: 'pending',

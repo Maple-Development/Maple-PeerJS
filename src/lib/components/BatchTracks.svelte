@@ -14,7 +14,8 @@
 
 	export interface BatchTrackRow {
 		title: string;
-		artist: string;
+		/** Left out for a track not known yet, which shows no artist line. */
+		artist?: string;
 		/** Left out where nothing has happened yet (e.g. while picking a device). */
 		status?: BatchTrackStatus;
 	}
@@ -127,9 +128,11 @@
 						<span class="text-on-surface block truncate text-xs font-semibold" title={track.title}
 							>{track.title || 'Untitled'}</span
 						>
-						<span class="text-on-surface-variant block truncate text-[11px]"
-							>{track.artist || 'Unknown artist'}</span
-						>
+						{#if track.artist !== undefined}
+							<span class="text-on-surface-variant block truncate text-[11px]"
+								>{track.artist || 'Unknown artist'}</span
+							>
+						{/if}
 					</span>
 					{#if track.status && track.status !== 'waiting'}
 						<span
