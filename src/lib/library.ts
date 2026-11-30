@@ -238,7 +238,7 @@ async function saveTransferredTrack(
 	if (duplicate && !onDuplicate) {
 		// The track stays as it is, but the album still takes the sender's details.
 		if (album && (await adoptReceivedAlbum(album, artwork))) await refreshLibrary();
-		return 'already-exists';
+		return { result: 'already-exists', id: duplicate.id };
 	}
 
 	const picture = artwork ? undefined : (await parseMetadataFast(audio))?.common.picture?.[0];
