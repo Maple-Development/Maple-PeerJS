@@ -832,7 +832,12 @@
 					{albumArtist} · {songs.length}
 					{songs.length === 1 ? 'track' : 'tracks'}{songFiles ? ` · ${formatSize(pickedSize)}` : ''}
 				{/snippet}
-				{@render trackCard(pickedAlbum.name || 'Untitled album', artwork, albumDetails)}
+				<BatchTracks
+					title={pickedAlbum.name || 'Untitled album'}
+					details={albumDetails}
+					tracks={pickedRows}
+					{artwork}
+				/>
 			{:else if multi}
 				{@const artists = new Set(songs.map((s) => s.artist || 'Unknown artist'))}
 				{#snippet tracksDetails()}

@@ -178,13 +178,17 @@ type Outcome = [outcome: TransferOutcome, detail?: string];
 function recordOutgoing(o: OutgoingOffer, ...[outcome, detail]: Outcome) {
 	const base = { id: o.transferId, title: o.label, artist: o.track.artist || undefined };
 	const info = { size: o.file.size, peer: o.target.name, outcome, detail, batch: o.batchId };
-	record({ ...base, ...info, direction: 'out' });
+	record({ ...base, ...info, batchName: batchNameOut(o), direction: 'out' });
 }
+/** The album's name, when the file is one of a batch sending an album (for the Transfers tab). */
+const batchNameOut = (o: OutgoingOffer) => (o.batchId ? o.album?.metadata.name : undefined);
+const batchNameIn = (t: IncomingTransfer) =>
+	t.batchId ? findBatchIn(t.batchId)?.album : undefined;
 function recordIncoming(t: IncomingTransfer, ...[outcome, detail, track]: [...Outcome, Meta?]) {
 	const { id, file, sender } = t.offer;
 	const base = { id, title: track?.title || file.name, artist: track?.artist || undefined };
 	const info = { size: file.size, peer: sender.name, outcome, detail, batch: t.batchId };
-	record({ ...base, ...info, direction: 'in' });
+	record({ ...base, ...info, batchName: batchNameIn(t), direction: 'in' });
 }
 export const clearTransferHistory = () => transferHistory.set([]);
 function openPeer(transferId: string): Promise<Peer> {
@@ -877,10 +881,9 @@ function request<E extends Requests>(event: E, payload: Parameters<PeerClientEve
 }
 type OfferArgs = [OwnDevice, TransferFile, Blob, Song, label?: string, batch?: TransferBatch];
 type AlbumArg = [album?: AlbumToSend]; // sent with the track when it's part of an album
-export async function sendOffer(...[target, file, data, song, label, batch, album]: [
-	...OfferArgs,
-	...AlbumArg
-]) {
+export async function sendOffer(
+	...[target, file, data, song, label, batch, album]: [...OfferArgs, ...AlbumArg]
+) {
 	label ??= file.name;
 	const strip = (key: string, value: unknown) =>
 		['image', 'source'].includes(key) ? undefined : value;
@@ -889,7 +892,17 @@ export async function sendOffer(...[target, file, data, song, label, batch, albu
 	const reply = await request('peer:offer', payload);
 	if (!reply.ok) return reply;
 	const { transferId } = reply;
-	const offer = { transferId, target, file, data, track, album, label, sent: 0, batchId: batch?.id };
+	const offer = {
+		transferId,
+		target,
+		file,
+		data,
+		track,
+		album,
+		label,
+		sent: 0,
+		batchId: batch?.id
+	};
 	outgoingOffers.update((list) => [...list, { ...offer, status: 'pending' }]);
 	const cancel = () => void cancelOutgoing(transferId);
 	if (!batch) showWaiting(transferId, target.name, ` to accept "${label}"`, cancel);
