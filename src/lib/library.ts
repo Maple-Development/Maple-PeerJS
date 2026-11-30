@@ -178,6 +178,34 @@ export async function importTransferredTrack(
 	);
 }
 
+/**
+ * A received album replaces the details of the album in this library with the same name and
+ * artist: its year, genre and (if it came with one) cover. The tracks already in that album stay
+ * in it, so there's one album, as the sender has it. Resolves with whether there was one to
+ * update. A failure is only logged: the track itself was handled either way.
+ */
+async function adoptReceivedAlbum(
+	album: TransferredAlbumMetadata,
+	artwork: Blob | undefined
+): Promise<boolean> {
+	try {
+		const existing = (await OPFS.get().albums()).find(
+			(entry) => entry.name === album.name && entry.artist === album.artist
+		);
+		if (!existing) return false;
+		await OPFS.album().edit({
+			...existing,
+			year: album.year,
+			genre: album.genre,
+			...(artwork ? { image: artwork } : {})
+		});
+		return true;
+	} catch (error) {
+		console.error("Couldn't update the album with the received details:", error);
+		return false;
+	}
+}
+
 async function saveTransferredTrack(
 	audio: File,
 	metadata: TransferredTrackMetadata,
@@ -188,7 +216,11 @@ async function saveTransferredTrack(
 ): Promise<'imported' | 'kept-both' | 'replaced' | 'already-exists'> {
 	const tracks = await OPFS.get().tracks();
 	const duplicate = findDuplicate(tracks, metadata);
-	if (duplicate && !onDuplicate) return 'already-exists';
+	if (duplicate && !onDuplicate) {
+		// The track stays as it is, but the album still takes the sender's details.
+		if (album && (await adoptReceivedAlbum(album, artwork))) await refreshLibrary();
+		return 'already-exists';
+	}
 
 	const picture = artwork ? undefined : (await parseMetadataFast(audio))?.common.picture?.[0];
 	const cover = artwork ?? (picture
@@ -230,6 +262,7 @@ async function saveTransferredTrack(
 		await saved?.remove().catch(() => {});
 		throw error;
 	}
+	if (album) await adoptReceivedAlbum(album, artwork);
 
 	statsManager.recordLibraryAdd(track.id);
 	if (duplicate && onDuplicate === 'replace') {

@@ -529,6 +529,9 @@ export class OPFS {
 					const imageArrayBuffer = await new Response(album.image).arrayBuffer();
 					await write(`/images/${imageFileName}`, imageArrayBuffer);
 					album.image = `/images/${imageFileName}`;
+					// Same path, new picture: drop the cached URL so covers load the new one. (Not
+					// revoked: a cover on screen may still be showing it.)
+					this.imageUrlCache.delete(album.image);
 				}
 				this.albumsCache[index] = album;
 				await this.writeCache('/albums/albums.json', this.albumsCache);
