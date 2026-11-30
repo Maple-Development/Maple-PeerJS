@@ -35,6 +35,7 @@ const transferredTrackSchema = z.object({
 });
 
 const albumSchema = z.object({
+	id: z.uuid().optional(),
 	name: z.string(),
 	artist: z.string(),
 	year: z.number(),

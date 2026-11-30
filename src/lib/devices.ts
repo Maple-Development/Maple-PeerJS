@@ -1,6 +1,6 @@
 import { writable, get } from 'svelte/store';
 import { toast } from 'svelte-sonner';
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, validate as isUuid } from 'uuid';
 
 import type { DeviceType, OwnDevice, PeerClientEvents, TransferBatch } from '$shared/types/peer';
 import type { TransferBatchTrack, TransferEnded, TransferFile } from '$shared/types/peer';
@@ -109,6 +109,8 @@ export type AlbumToSend = { metadata: TransferredAlbumMetadata; artwork?: Transf
  */
 export async function albumToSend(album: Album): Promise<AlbumToSend> {
 	const metadata: TransferredAlbumMetadata = {
+		// The receiver files the album under the same ID (it only accepts a UUID).
+		...(isUuid(album.id) ? { id: album.id } : {}),
 		name: album.name,
 		artist: album.artist,
 		year: album.year,

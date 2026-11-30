@@ -107,7 +107,10 @@ export type AckMessage = {
 export type TransferredTrackMetadata = Omit<Song, 'image' | 'source'>;
 
 /** The album a track was sent as part of ("Send to Device" on an album), minus its cover. */
-export type TransferredAlbumMetadata = Pick<Album, 'name' | 'artist' | 'year' | 'genre'>;
+export type TransferredAlbumMetadata = Pick<Album, 'name' | 'artist' | 'year' | 'genre'> & {
+	/** The sender's ID for the album, which the receiver keeps. Missing from older senders. */
+	id?: string;
+};
 
 /** An album's cover, sent with each of its tracks so the receiver's album gets the same one. */
 export type TransferredArtwork = { bytes: ArrayBuffer; type: string };
