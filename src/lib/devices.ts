@@ -2,7 +2,7 @@ import { writable, get } from 'svelte/store';
 import { toast } from 'svelte-sonner';
 import { v4 as uuidv4 } from 'uuid';
 
-import type { OwnDevice, PeerClientEvents, TransferBatch } from '$shared/types/peer';
+import type { DeviceType, OwnDevice, PeerClientEvents, TransferBatch } from '$shared/types/peer';
 import type { TransferBatchTrack, TransferEnded, TransferFile } from '$shared/types/peer';
 import type { TransferOffer, TransferReply } from '$shared/types/peer';
 
@@ -179,8 +179,10 @@ export function watchDevices(client: MapleSocket) {
 	socket = client;
 	const myId = getBrowserDeviceId();
 	myId.then((id) => selfId.set(id));
-	const name = () => localStorage.getItem(NAME_KEY)?.trim() || defaultName();
-	client.on('connect', async () => client.emit('peer:register', { id: await myId, name: name() }));
+	client.on('connect', async () => {
+		const registration = { id: await myId, name: currentName(), deviceType: detectDeviceType() };
+		client.emit('peer:register', registration);
+	});
 	client.on('peer:devices', (list) => {
 		devices.set(list);
 		dropDevices((id) => !list.some((device) => device.id === id));
