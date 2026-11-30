@@ -28,18 +28,22 @@
 	import { formatSize } from '$lib/devices';
 
 	/**
-	 * The card for several tracks in the transfer popup: "N tracks" and their details, which
-	 * opens to list every track and how far along each is.
+	 * The card for several tracks (in the transfer popup and the Transfers tab): "N tracks", or
+	 * an album's or playlist's name, and their details, which opens to list every track and how
+	 * far along each is.
 	 */
 	let {
 		title,
 		details,
-		tracks
+		tracks,
+		artwork
 	}: {
 		title: string;
 		details: Snippet;
 		/** Every track, in order. Without a list the card can't open. */
 		tracks?: BatchTrackRow[];
+		/** A cover to show (e.g. an album's) in place of the tracks icon. */
+		artwork?: string;
 	} = $props();
 
 	let open = $state(false);
@@ -73,17 +77,21 @@
 		onclick={() => (open = !open)}
 		class="hover:bg-on-surface/5 flex w-full cursor-pointer items-center gap-3 p-3 text-left transition-colors disabled:cursor-default disabled:hover:bg-transparent"
 	>
-		<div
-			class="bg-primary-container text-on-primary-container flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
-			aria-hidden="true"
-		>
-			<svg width="20" height="20" viewBox="0 0 24 24">
-				<path
-					fill="currentColor"
-					d="M12.5 15q1.05 0 1.775-.725T15 12.5V7h3V5h-4v5.5q-.325-.25-.7-.375T12.5 10q-1.05 0-1.775.725T10 12.5t.725 1.775T12.5 15M8 18q-.825 0-1.412-.587T6 16V4q0-.825.588-1.412T8 2h12q.825 0 1.413.588T22 4v12q0 .825-.587 1.413T20 18zm-4 4q-.825 0-1.412-.587T2 20V6h2v14h14v2z"
-				/>
-			</svg>
-		</div>
+		{#if artwork}
+			<img src={artwork} alt="" class="h-11 w-11 shrink-0 rounded-xl object-cover" />
+		{:else}
+			<div
+				class="bg-primary-container text-on-primary-container flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
+				aria-hidden="true"
+			>
+				<svg width="20" height="20" viewBox="0 0 24 24">
+					<path
+						fill="currentColor"
+						d="M12.5 15q1.05 0 1.775-.725T15 12.5V7h3V5h-4v5.5q-.325-.25-.7-.375T12.5 10q-1.05 0-1.775.725T10 12.5t.725 1.775T12.5 15M8 18q-.825 0-1.412-.587T6 16V4q0-.825.588-1.412T8 2h12q.825 0 1.413.588T22 4v12q0 .825-.587 1.413T20 18zm-4 4q-.825 0-1.412-.587T2 20V6h2v14h14v2z"
+					/>
+				</svg>
+			</div>
+		{/if}
 		<div class="min-w-0 flex-1">
 			<p class="text-on-surface truncate text-sm font-semibold">{title}</p>
 			<p class="text-on-surface-variant truncate text-xs">{@render details()}</p>

@@ -67,7 +67,9 @@ export type IncomingBatch = BatchFlags & InBatchBase & InBatchList & InBatchMore
 export type TransferOutcome = 'sent' | 'imported' | 'discarded' | 'declined' | 'expired' | Ended;
 type FinishedBase = { id: string; direction: 'in' | 'out'; title: string; artist?: string };
 type FinishedInfo = { size: number; peer: string; outcome: TransferOutcome; detail?: string };
-export type FinishedTransfer = FinishedBase & FinishedInfo & { batch?: string; endedAt: number };
+// A batch's files share `batch` (its ID); `batchName` is the album's or playlist's name, if it's one.
+type FinishedBatch = { batch?: string; batchName?: string };
+export type FinishedTransfer = FinishedBase & FinishedInfo & FinishedBatch & { endedAt: number };
 
 export const devices = writable<OwnDevice[]>([]);
 export const selfId = writable('');
