@@ -130,7 +130,10 @@ export async function albumToSend(album: Album): Promise<AlbumToSend> {
  * A playlist sent with its tracks: its details and cover go in the start messages, so the
  * receiver can make the same playlist from the tracks once they've arrived.
  */
-export type PlaylistToSend = { metadata: TransferredPlaylistMetadata; artwork?: TransferredArtwork };
+export type PlaylistToSend = {
+	metadata: TransferredPlaylistMetadata;
+	artwork?: TransferredArtwork;
+};
 
 /** What's sent of a playlist along with its tracks (see albumToSend for the cover). */
 export async function playlistToSend(playlist: Playlist): Promise<PlaylistToSend> {
@@ -219,10 +222,14 @@ function recordOutgoing(o: OutgoingOffer, ...[outcome, detail]: Outcome) {
 	const info = { size: o.file.size, peer: o.target.name, outcome, detail, batch: o.batchId };
 	record({ ...base, ...info, batchName: batchNameOut(o), direction: 'out' });
 }
-/** The album's name, when the file is one of a batch sending an album (for the Transfers tab). */
-const batchNameOut = (o: OutgoingOffer) => (o.batchId ? o.album?.metadata.name : undefined);
-const batchNameIn = (t: IncomingTransfer) =>
-	t.batchId ? findBatchIn(t.batchId)?.album : undefined;
+/** The album's or playlist's name, when the file is one of a batch of it (for the Transfers tab). */
+function batchNameOut(o: OutgoingOffer) {
+	return o.batchId ? (o.album?.metadata.name ?? o.playlist?.metadata.name) : undefined;
+}
+function batchNameIn(t: IncomingTransfer) {
+	const batch = t.batchId ? findBatchIn(t.batchId) : undefined;
+	return batch?.album ?? batch?.playlist;
+}
 function recordIncoming(t: IncomingTransfer, ...[outcome, detail, track]: [...Outcome, Meta?]) {
 	const { id, file, sender } = t.offer;
 	const base = { id, title: track?.title || file.name, artist: track?.artist || undefined };
@@ -960,7 +967,8 @@ async function addBatchItem(batchId: string, transfer: IncomingTransfer, at: num
 	let entry = incomingPlaylists.get(batchId);
 	if (!entry) incomingPlaylists.set(batchId, (entry = { saving: 0, trackIds: [] }));
 	if (received?.playlist) entry.metadata = received.playlist;
-	else if (!entry.metadata && batch.playlist) entry.metadata = { name: batch.playlist, description: '' };
+	else if (!entry.metadata && batch.playlist)
+		entry.metadata = { name: batch.playlist, description: '' };
 	entry.artwork ??= received?.playlistArtwork;
 	entry.saving++;
 	const save = [batch.location, batch.folderName, onDuplicate, true] as const;
@@ -1015,10 +1023,9 @@ function request<E extends Requests>(event: E, payload: Parameters<PeerClientEve
 }
 type OfferArgs = [OwnDevice, TransferFile, Blob, Song, label?: string, batch?: TransferBatch];
 type FromArg = [from?: TracksCollection]; // sent with the track when it's part of one
-export async function sendOffer(...[target, file, data, song, label, batch, from]: [
-	...OfferArgs,
-	...FromArg
-]) {
+export async function sendOffer(
+	...[target, file, data, song, label, batch, from]: [...OfferArgs, ...FromArg]
+) {
 	label ??= file.name;
 	const strip = (key: string, value: unknown) =>
 		['image', 'source'].includes(key) ? undefined : value;

@@ -883,7 +883,12 @@
 					Playlist · {songs.length}
 					{songs.length === 1 ? 'track' : 'tracks'}{songFiles ? ` · ${formatSize(pickedSize)}` : ''}
 				{/snippet}
-				{@render trackCard(pickedPlaylist.name || 'Untitled playlist', artwork, playlistDetails)}
+				<BatchTracks
+					title={pickedPlaylist.name || 'Untitled playlist'}
+					details={playlistDetails}
+					tracks={pickedRows}
+					{artwork}
+				/>
 			{:else if multi}
 				{@const artists = new Set(songs.map((s) => s.artist || 'Unknown artist'))}
 				{#snippet tracksDetails()}
