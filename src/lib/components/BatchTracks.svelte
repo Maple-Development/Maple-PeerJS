@@ -16,6 +16,8 @@
 		title: string;
 		/** Left out for a track not known yet, which shows no artist line. */
 		artist?: string;
+		/** The file's size in bytes, when known. */
+		size?: number;
 		/** Left out where nothing has happened yet (e.g. while picking a device). */
 		status?: BatchTrackStatus;
 	}
@@ -23,6 +25,7 @@
 
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { formatSize } from '$lib/devices';
 
 	/**
 	 * The card for several tracks in the transfer popup: "N tracks" and their details, which
@@ -128,9 +131,14 @@
 						<span class="text-on-surface block truncate text-xs font-semibold" title={track.title}
 							>{track.title || 'Untitled'}</span
 						>
-						{#if track.artist !== undefined}
+						{#if track.artist !== undefined || track.size !== undefined}
 							<span class="text-on-surface-variant block truncate text-[11px]"
-								>{track.artist || 'Unknown artist'}</span
+								>{[
+									track.artist !== undefined && (track.artist || 'Unknown artist'),
+									track.size !== undefined && formatSize(track.size)
+								]
+									.filter(Boolean)
+									.join(' · ')}</span
 							>
 						{/if}
 					</span>

@@ -327,6 +327,7 @@
 		songs.map((s, i) => ({
 			title: s.title,
 			artist: s.artist,
+			size: songFiles?.[i]?.size,
 			status: songFiles?.[i] === null ? 'unreadable' : undefined
 		}))
 	);
@@ -341,7 +342,7 @@
 	// arriving.
 	let batchInTracks: BatchTrackRow[] | undefined = $derived(
 		batchIn &&
-			(batchIn.tracks ??
+			(batchIn.tracks?.map(({ title, artist, file }) => ({ title, artist, size: file.size })) ??
 				Array.from(
 					{ length: batchIn.count },
 					(_, i): BatchTrackRow =>
@@ -378,7 +379,7 @@
 						: i === batchOut.index && batchOut.status === 'sending'
 							? 'active'
 							: 'waiting';
-			return { title: song.title, artist: song.artist, status };
+			return { title: song.title, artist: song.artist, size: batchOut.items[i].file.size, status };
 		})
 	);
 	let artwork = $state<string>();

@@ -175,15 +175,16 @@ export interface IncomingBatch {
 	count: number;
 	size: number;
 	/**
-	 * Those files' tracks, in order, as the sender listed them. Missing if this tab first heard of
-	 * the batch partway through (only the first offer carries the list).
+	 * Those files' tracks and files, in order, as the sender listed them. Once accepted, only
+	 * files that match this list are taken. Missing if this tab first heard of the batch partway
+	 * through (only the first offer carries the list).
 	 */
-	tracks?: TransferBatchTrack[];
+	tracks?: TransferBatch['tracks'];
 	/**
 	 * The tracks of files that have started arriving, from their start messages, by their place
 	 * in the batch. Fills in the list when `tracks` is missing.
 	 */
-	known: (TransferBatchTrack | undefined)[];
+	known: (Pick<TransferBatchTrack, 'title' | 'artist'> | undefined)[];
 	/** The batch index of this device's first file, which `tracks` and `results` count from. */
 	start: number;
 	/** Where the file on offer or arriving now is in `tracks`. */
@@ -1080,18 +1081,20 @@ async function offerBatchItem(batchId: string): Promise<TransferReply> {
 		return { ok: false, error: 'These tracks are no longer being sent.' };
 	}
 	const item = batch.items[batch.index];
-	const size = batch.items.slice(batch.index).reduce((sum, i) => sum + i.file.size, 0);
+	const remainingBytes = batch.items.slice(batch.index).reduce((sum, i) => sum + i.file.size, 0);
 	const reply = await sendOffer(batch.target, item.file, item.data, item.song, item.label, {
 		id: batch.id,
 		index: batch.index,
 		count: batch.items.length,
-		size,
-		// The first offer lists every track, so the other device can show what it's accepting.
+		remainingBytes,
+		// Only the first offer lists every track and its file, so the other device can show what
+		// it's accepting (and take only those files).
 		...(batch.index === 0
 			? {
-					tracks: batch.items.map(({ song }) => ({
+					tracks: batch.items.map(({ song, file }) => ({
 						title: (song.title || song.fileName || '').slice(0, 200),
-						artist: (song.artist || '').slice(0, 200)
+						artist: (song.artist || '').slice(0, 200),
+						file
 					}))
 				}
 			: {})
@@ -1286,7 +1289,7 @@ function receiveBatchOffer(offer: TransferOffer, info: TransferBatch) {
 				id: info.id,
 				sender: offer.sender,
 				count: info.count - info.index,
-				size: info.size,
+				size: info.remainingBytes,
 				tracks: info.tracks?.slice(info.index),
 				known: [],
 				start: info.index,
@@ -1306,14 +1309,23 @@ function receiveBatchOffer(offer: TransferOffer, info: TransferBatch) {
 		incomingTransfers.update((list) => [...list, transfer]);
 		return;
 	}
+	// The file the sender listed at this place: it must be the one offered.
+	const listed = batch.tracks?.[info.index - batch.start]?.file;
+	const unlisted =
+		!!batch.tracks &&
+		(!listed ||
+			listed.name !== offer.file.name ||
+			listed.size !== offer.file.size ||
+			listed.type !== offer.file.type);
 	if (
 		batch.sender.id !== offer.sender.id ||
 		batch.status !== 'receiving' ||
 		batch.transferId ||
-		batch.cancelling
+		batch.cancelling ||
+		unlisted
 	) {
-		// The batch was stopped here (or a file is already arriving): turning this file down
-		// stops the sender too.
+		// The batch was stopped here, a file is already arriving, or this isn't a file the user
+		// accepted: turning it down stops the sender too.
 		void respondToOffer(offer.id, false);
 		return;
 	}
