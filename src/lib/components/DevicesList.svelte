@@ -1,8 +1,19 @@
 <script lang="ts">
 	import { Button } from 'm3-svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import type { OwnDevice } from '$shared/types/peer';
 	import { tracks } from '$lib/global.svelte';
-	import { devices, renameSelf, selfId } from '$lib/devices';
+	import {
+		devices,
+		incomingBatches,
+		isBatchOver,
+		MAX_BATCH_TRACKS,
+		outgoingBatch,
+		planSync,
+		renameSelf,
+		selfId,
+		tracksToSend
+	} from '$lib/devices';
 	import SelectTracks from './SelectTracks.svelte';
 
 	const MAX_NAME = 40; // max name allowed
@@ -14,6 +25,45 @@
 	let self = $derived($devices.find((d) => d.id === $selfId));
 	let others = $derived($devices.filter((d) => d.id !== $selfId));
 	let trackCount = $derived(tracks().length);
+
+	type Plan = Awaited<ReturnType<typeof planSync>>;
+	type ReadyPlan = Extract<Plan, { ok: true }>;
+
+	const plans = new SvelteMap<string, Plan>();
+	
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity
+	const comparedAt = new Map<string, string>();
+
+	// don't compare if a batch is active
+	let batchActive = $derived(
+		($outgoingBatch && !isBatchOver($outgoingBatch)) ||
+			$incomingBatches.some((b) => !isBatchOver(b))
+	);
+
+	const countsOf = (device: OwnDevice) => `${device.trackCount}:${trackCount}`;
+
+	// compare if the library counts have changed
+	$effect(() => {
+		if (batchActive) return;
+		for (const device of others) {
+			const counts = countsOf(device);
+			if (comparedAt.get(device.id) !== counts) compare(device.id, counts);
+		}
+	});
+
+	async function compare(id: string, counts: string) {
+		comparedAt.set(id, counts);
+		const plan = await planSync(id).catch(
+			(): Plan => ({ ok: false, error: "Couldn't read this device's library." })
+		);
+		if (comparedAt.get(id) === counts) plans.set(id, plan); // ignore outdated answers
+	}
+
+	// open the send popup with this device picked
+	function sync(device: OwnDevice, plan: ReadyPlan) {
+		const songs = [...plan.missing, ...plan.duplicates].slice(0, MAX_BATCH_TRACKS);
+		tracksToSend.set({ songs, targetId: device.id });
+	}
 
 	function startRename() {
 		if (!self) return;
@@ -137,6 +187,7 @@
 
 			<!-- all other devices -->
 			{#each others as device (device.id)}
+				{@const plan = plans.get(device.id)}
 				<div class="bg-surface-container flex flex-col gap-4 rounded-3xl p-4 sm:p-5">
 					<div class="flex flex-wrap items-center justify-between gap-3">
 						<div class="flex min-w-0 flex-1 items-center gap-3.5">
@@ -150,12 +201,38 @@
 										{device.trackCount === 1 ? 'track' : 'tracks'}
 									{/if}
 								</p>
+								<p class="text-on-surface-variant mt-0.5 text-xs">
+									<!-- show sync info, such as how many tracks are missing or duplicated -->
+									{#if !plan}
+										Comparing libraries…
+									{:else if !plan.ok}
+										<span class="text-error">{plan.error}</span>
+									{:else if !plan.missing.length && !plan.duplicates.length}
+										Device is synced
+									{:else}
+										<span class="text-primary font-semibold">
+											{plan.missing.length.toLocaleString()} missing
+										</span>
+										{#if plan.duplicates.length}
+											· {plan.duplicates.length.toLocaleString()} possible duplicates
+										{/if}
+									{/if}
+								</p>
 							</div>
 						</div>
 
 						<div class="flex shrink-0 flex-wrap items-center gap-2">
+							{#if plan && !plan.ok}
+								<Button variant="text" onclick={() => compare(device.id, countsOf(device))}>
+									Try again
+								</Button>
+							{:else if plan && (plan.missing.length || plan.duplicates.length)}
+								<Button variant="filled" disabled={batchActive} onclick={() => sync(device, plan)}
+									>Sync</Button
+								>
+							{/if}
 							<!-- Opens the track picker -->
-							<Button variant="tonal" onclick={() => (selecting = true)}>Send…</Button>
+							<Button variant="tonal" onclick={() => (selecting = true)}>Send</Button>
 						</div>
 					</div>
 				</div>

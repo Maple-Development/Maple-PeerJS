@@ -4,7 +4,7 @@ import { v4 as uuidv4, validate as isUuid } from 'uuid';
 
 import type { DeviceType, OwnDevice, PeerClientEvents, TransferBatch } from '$shared/types/peer';
 import type { TransferBatchTrack, TransferEnded, TransferFile } from '$shared/types/peer';
-import type { TransferOffer, TransferReply, ManifestReply, ManifestTrack } from '$shared/types/peer';
+import type { TransferOffer, TransferReply, ManifestReply } from '$shared/types/peer';
 
 import type { DataConnection, Peer } from 'peerjs';
 import {
@@ -100,7 +100,7 @@ export const selfId = writable('');
 export const incomingTransfers = writable<IncomingTransfer[]>([]);
 export const outgoingOffers = writable<OutgoingOffer[]>([]);
 // `album` or `playlist` is set when the tracks are an album's or a playlist's, in their order.
-type ToSend = { songs: Song[]; album?: Album; playlist?: Playlist; onSent?: () => void };
+type ToSend = { songs: Song[]; album?: Album; playlist?: Playlist; targetId?: string; onSent?: () => void };
 export const tracksToSend = writable<ToSend | null>(null);
 export const outgoingBatch = writable<OutgoingBatch | null>(null);
 export const incomingBatches = writable<IncomingBatch[]>([]);
@@ -1150,7 +1150,7 @@ export async function planSync(deviceId: string) {
 	return { ok: true as const, missing, duplicates };
 }
 
-export async function sendSync(target: OwnDevice, songs: Song[]): Promise<TransferReply> {
+export async function sendSync(target: OwnDevice, songs: Song[], from?: TracksCollection): Promise<TransferReply> {
 	// get the tracks to send
 	const { openTrackFile } = await import('./library');
 	const picked = songs.slice(0, MAX_BATCH_TRACKS);
@@ -1172,7 +1172,7 @@ export async function sendSync(target: OwnDevice, songs: Song[]): Promise<Transf
 	// if there's only one item, send it as an offer instead of a batch
 	if (items.length === 1) {
 		const { file, data, song, label } = items[0];
-		return sendOffer(target, file, data, song, label);
+		return sendOffer(target, file, data, song, label, undefined, from);
 	}
-	return sendBatch(target, items, picked.length - items.length);
+	return sendBatch(target, items, picked.length - items.length, from);
 }
