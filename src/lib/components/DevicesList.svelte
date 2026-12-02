@@ -32,7 +32,7 @@
 	const plans = new SvelteMap<string, Plan>();
 	
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity
-	const comparedAt = new Map<string, string>();
+	const comparedAt = new Map<string, { counts: string }>(); 
 
 	// don't compare if a batch is active
 	let batchActive = $derived(
@@ -44,19 +44,27 @@
 
 	// compare if the library counts have changed
 	$effect(() => {
+		// if a device goes offline, it needs to be compared when back | Fixes the initial sync issue
+		for (const id of comparedAt.keys()) {
+			if (!others.some((d) => d.id === id)) {
+				comparedAt.delete(id);
+				plans.delete(id);
+			}
+		}
 		if (batchActive) return;
 		for (const device of others) {
 			const counts = countsOf(device);
-			if (comparedAt.get(device.id) !== counts) compare(device.id, counts);
+			if (comparedAt.get(device.id)?.counts !== counts) compare(device.id, counts);
 		}
 	});
 
 	async function compare(id: string, counts: string) {
-		comparedAt.set(id, counts);
+		const request = { counts };
+		comparedAt.set(id, request);
 		const plan = await planSync(id).catch(
 			(): Plan => ({ ok: false, error: "Couldn't read this device's library." })
 		);
-		if (comparedAt.get(id) === counts) plans.set(id, plan); // ignore outdated answers
+		if (comparedAt.get(id) === request) plans.set(id, plan); // ignore outdated answers
 	}
 
 	// open the send popup with this device picked
