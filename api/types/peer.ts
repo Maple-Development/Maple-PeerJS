@@ -121,5 +121,5 @@ export interface PeerServerEvents {
     'peer:decision': (decision: TransferDecision) => void;
     'peer:ended': (event: TransferEnded) => void;
     'peer:connect': (event: TransferReady) => void;
-    'peer:manifest': (reply: (tracks: ManifestTrack[]) => void) => void;
+    'peer:manifest': (reply: (tracks: ManifestTrack[] | null) => void) => void;
 }

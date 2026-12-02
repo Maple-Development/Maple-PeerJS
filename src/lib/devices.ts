@@ -4,7 +4,7 @@ import { v4 as uuidv4, validate as isUuid } from 'uuid';
 
 import type { DeviceType, OwnDevice, PeerClientEvents, TransferBatch } from '$shared/types/peer';
 import type { TransferBatchTrack, TransferEnded, TransferFile } from '$shared/types/peer';
-import type { TransferOffer, TransferReply } from '$shared/types/peer';
+import type { TransferOffer, TransferReply, ManifestReply, ManifestTrack } from '$shared/types/peer';
 
 import type { DataConnection, Peer } from 'peerjs';
 import {
@@ -35,6 +35,8 @@ import { INTERNAL_LOCATION } from './preferences/usersettings';
 
 const OFFER_TIMEOUT_MS = 10_000;
 const NEXT_FILE_TIMEOUT_MS = 30_000; // a receiver stops waiting for a batch's next file
+const MANIFEST_TIMEOUT_MS = 15_000;
+const MAX_MANIFEST_BYTES = 950_000; // 950 KB, as 1MB is the max
 export const MAX_BATCH_TRACKS = 500;
 const NOTICE_MS = 5_000;
 const CANCELLED_BY_SENDER = 'This transfer was canceled by the sender.';
@@ -373,6 +375,10 @@ export function watchDevices(client: MapleSocket) {
 		} catch {
 			if (peers.get(transferId) === opening) failOutgoing(transferId, NO_RESPONSE);
 		}
+	});
+
+	client.on('peer:manifest', (reply) => {
+		ownManifest().then(reply, () => reply(null));
 	});
 
 	client.on('peer:ended', ({ transferId, reason }) => {
@@ -1105,4 +1111,68 @@ export function renameSelf(name: string) {
 	if (!trimmed || trimmed.length > MAX_NAME || !id) return;
 	localStorage.setItem(NAME_KEY, trimmed);
 	socket?.emit('peer:register', registration(id, trimmed));
+}
+
+// create the manifest for this device
+async function ownManifest() {
+	const tracks = (await OPFS.get().tracks()).map(({ id, title, artist }) => ({ id, title, artist }));
+	const size = new TextEncoder().encode(JSON.stringify(tracks)).length;
+	return size > MAX_MANIFEST_BYTES ? null : tracks;
+}
+
+async function fetchManifest(targetDeviceId: string): Promise<ManifestReply> {
+	if (!socket?.connected) return { ok: false, error: 'Not connected.' };
+	try {
+		return await socket.timeout(MANIFEST_TIMEOUT_MS).emitWithAck('peer:manifest', { targetDeviceId });
+	} catch {
+		return { ok: false, error: 'The server did not respond.' };
+	}
+}
+
+// findDuplicate from library.ts
+const trackKey = (t: { title: string; artist: string }) => `${t.title}\0${t.artist}`;
+
+export async function planSync(deviceId: string) {
+	const reply = await fetchManifest(deviceId);
+	if (!reply.ok) return reply;
+	// get the ids and keys of the tracks in the manifest
+	const ids = new Set(reply.tracks.map((t) => t.id));
+	const keys = new Set(reply.tracks.map(trackKey));
+
+	// find the tracks that are missing or duplicated
+	const missing: Song[] = [];
+	const duplicates: Song[] = [];
+	for (const song of await OPFS.get().tracks()) {
+		if (!ids.has(song.id)) (keys.has(trackKey(song)) ? duplicates : missing).push(song);
+	}
+
+	// return the missing and duplicated tracks
+	return { ok: true as const, missing, duplicates };
+}
+
+export async function sendSync(target: OwnDevice, songs: Song[]): Promise<TransferReply> {
+	// get the tracks to send
+	const { openTrackFile } = await import('./library');
+	const picked = songs.slice(0, MAX_BATCH_TRACKS);
+
+	// open the files
+	const files = await Promise.all(picked.map((s) => openTrackFile(s).catch(() => undefined)));
+
+	// create the items to send
+	const items = picked.flatMap((song, i): OutgoingBatchItem[] => {
+		const data = files[i];
+		if (!data) return [];
+		const name = song.fileName || `${song.title}.${song.ext}`;
+		return [{ song, label: song.title, data, file: { name, size: data.size, type: data.type } }];
+	});
+
+	// if no items, return an error
+	if (!items.length) return { ok: false, error: "Couldn't read these tracks." };
+
+	// if there's only one item, send it as an offer instead of a batch
+	if (items.length === 1) {
+		const { file, data, song, label } = items[0];
+		return sendOffer(target, file, data, song, label);
+	}
+	return sendBatch(target, items, picked.length - items.length);
 }

@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { transferRequestSchema, deviceRegistrationSchema, transferDecisionSchema, transferCancelSchema, transferReadySchema, transferFinishSchema, manifestRequestSchema, manifestSchema } from "../validation/peer.js";
 
 const OFFER_EXPIRY_MS = 300_000; // 5 minutes until expiration
-const MANIFEST_TIMEOUT_MS = 60_000; // 1 minute until timeout
+const MANIFEST_TIMEOUT_MS = 10_000; // 10 seconds until timeout
 
 interface ConnectedDevice {
 	device: OwnDevice;
@@ -199,6 +199,12 @@ export class PeerManager {
 				answer = await targetSocket.timeout(MANIFEST_TIMEOUT_MS).emitWithAck('peer:manifest');
 			} catch {
 				reply({ ok: false, error: "The other device didn't answer." });
+				return;
+			}
+
+			// a device will refuse to send it's list if something is wrong with it, so we error if nothing is sent
+			if (answer === null) {
+				reply({ ok: false, error: 'The other device did not send a library list.' });
 				return;
 			}
 
