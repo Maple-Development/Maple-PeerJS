@@ -73,6 +73,18 @@ export interface DeviceRegistration {
     trackCount?: number;
 }
 
+export interface ManifestTrack {
+    id: string;
+    title: string;
+    artist: string;
+}
+
+export interface ManifestRequest {
+    targetDeviceId: string;
+}
+
+export type ManifestReply = | { ok: true; tracks: ManifestTrack[] } | { ok: false; error: string};
+
 export type TransferReply = | { ok: true; transferId: string } | { ok: false; error: string};
 
 export interface PeerClientEvents {
@@ -97,6 +109,10 @@ export interface PeerClientEvents {
         request: TransferFinish,
         reply: (result: TransferReply) => void
     ) => void
+    'peer:manifest': (
+        request: ManifestRequest,
+        reply: (result: ManifestReply) => void
+    ) => void
 }
 
 export interface PeerServerEvents {
@@ -105,4 +121,5 @@ export interface PeerServerEvents {
     'peer:decision': (decision: TransferDecision) => void;
     'peer:ended': (event: TransferEnded) => void;
     'peer:connect': (event: TransferReady) => void;
+    'peer:manifest': (reply: (tracks: ManifestTrack[]) => void) => void;
 }

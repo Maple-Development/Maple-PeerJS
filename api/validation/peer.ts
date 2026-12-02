@@ -25,9 +25,20 @@ const transferBatchSchema = z.object({
 	tracks: z.array(batchTrackSchema).max(MAX_BATCH_FILES).optional(),
 	album: z.string().trim().min(1).max(255).optional(),
 	playlist: z.string().trim().min(1).max(255).optional()
-}).refine(({ album, playlist }) => !(album && playlist), {
-	message: 'A batch is an album or a playlist, not both.'
+})
+
+export const manifestRequestSchema = z.object({
+	targetDeviceId: z.string().min(1).max(128)
 });
+
+export const manifestSchema = z
+	.array(
+		z.object({
+			id: z.string().min(1).max(128),
+			title: z.string(),
+			artist: z.string()
+		})
+	)
 
 export const transferRequestSchema = z.object({
 	targetDeviceId: z.string().min(1).max(128),

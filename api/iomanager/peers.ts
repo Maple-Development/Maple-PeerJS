@@ -4,9 +4,10 @@ import type { MapleServer, MapleSocket } from "../types/socket.js";
 import { activeSession } from "../auth/session.js";
 import { accountRoom } from "./io.js";
 import { randomUUID } from "node:crypto";
-import { transferRequestSchema, deviceRegistrationSchema, transferDecisionSchema, transferCancelSchema, transferReadySchema, transferFinishSchema } from "../validation/peer.js";
+import { transferRequestSchema, deviceRegistrationSchema, transferDecisionSchema, transferCancelSchema, transferReadySchema, transferFinishSchema, manifestRequestSchema, manifestSchema } from "../validation/peer.js";
 
 const OFFER_EXPIRY_MS = 300_000; // 5 minutes until expiration
+const MANIFEST_TIMEOUT_MS = 60_000; // 1 minute until timeout
 
 interface ConnectedDevice {
 	device: OwnDevice;
@@ -152,6 +153,63 @@ export class PeerManager {
 			entry.socketIds.add(client.id);
 			registeredDeviceId = id;
 			publish();
+		});
+
+		client.on('peer:manifest', async (request, reply) => {
+			if (typeof reply !== 'function') {
+				return;
+			}
+
+			const sessionExpiresAt = activeSession(this.db, user);
+			if (sessionExpiresAt === undefined) {
+				reply({ ok: false, error: 'Your session has expired.' });
+				client.disconnect(true);
+				return;
+			}
+
+			const parsed = manifestRequestSchema.safeParse(request);
+			if (!parsed.success) {
+				reply({ ok: false, error: 'Invalid library request.' });
+				return;
+			}
+
+			if (registeredDeviceId === undefined) {
+				reply({ ok: false, error: 'Register this device first.' });
+				return;
+			}
+
+			// get the target device (own device)
+			const target = this.accounts.get(user.id)?.get(parsed.data.targetDeviceId);
+			const targetSocketId = target?.socketIds.values().next().value;
+			const targetSocket =
+				targetSocketId === undefined ? undefined : this.io.sockets.sockets.get(targetSocketId);
+
+			if (!target || !targetSocket) {
+				reply({ ok: false, error: 'The target device is unavailable.' });
+				return;
+			}
+
+			if (target.device.id === registeredDeviceId) {
+				reply({ ok: false, error: 'Choose another device' });
+				return;
+			}
+
+			let answer: unknown;
+			try {
+				answer = await targetSocket.timeout(MANIFEST_TIMEOUT_MS).emitWithAck('peer:manifest');
+			} catch {
+				reply({ ok: false, error: "The other device didn't answer." });
+				return;
+			}
+
+			// validate the data
+			const tracks = manifestSchema.safeParse(answer);
+			if (!tracks.success) {
+				reply({ ok: false, error: 'The other device sent an invalid library list.' });
+				return;
+			}
+
+			reply({ ok: true, tracks: tracks.data });
 		});
 
         client.on('peer:offer', (request, reply) => {
