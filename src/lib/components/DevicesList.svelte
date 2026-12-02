@@ -11,8 +11,8 @@
 		outgoingBatch,
 		planSync,
 		renameSelf,
-		selfId,
-		tracksToSend
+		openSendPopup,
+		selfId
 	} from '$lib/devices';
 	import SelectTracks from './SelectTracks.svelte';
 
@@ -70,7 +70,7 @@
 	// open the send popup with this device picked
 	function sync(device: OwnDevice, plan: ReadyPlan) {
 		const songs = [...plan.missing, ...plan.duplicates].slice(0, MAX_BATCH_TRACKS);
-		tracksToSend.set({ songs, targetId: device.id });
+		void openSendPopup({ songs, targetId: device.id });
 	}
 
 	function startRename() {

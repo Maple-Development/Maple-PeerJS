@@ -102,6 +102,11 @@ export const outgoingOffers = writable<OutgoingOffer[]>([]);
 // `album` or `playlist` is set when the tracks are an album's or a playlist's, in their order.
 type ToSend = { songs: Song[]; album?: Album; playlist?: Playlist; targetId?: string; onSent?: () => void };
 export const tracksToSend = writable<ToSend | null>(null);
+
+export async function openSendPopup(toSend: ToSend) {
+	await IFS.requestReadAccess(toSend.songs.map((s) => s.source)).catch(() => {});
+	tracksToSend.set(toSend);
+}
 export const outgoingBatch = writable<OutgoingBatch | null>(null);
 export const incomingBatches = writable<IncomingBatch[]>([]);
 export const transferHistory = writable<FinishedTransfer[]>([]);

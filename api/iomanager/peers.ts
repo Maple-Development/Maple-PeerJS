@@ -33,6 +33,10 @@ interface ApprovedBatch {
 	timer?: ReturnType<typeof setTimeout>;
 }
 
+function newestSocket(device: ConnectedDevice): string | undefined {
+	return [...device.socketIds].at(-1);
+}
+
 function batchKey(senderSocketId: string, batchId: string): string {
 	return `${senderSocketId}:${batchId}`;
 }
@@ -180,7 +184,7 @@ export class PeerManager {
 
 			// get the target device (own device)
 			const target = this.accounts.get(user.id)?.get(parsed.data.targetDeviceId);
-			const targetSocketId = target?.socketIds.values().next().value;
+			const targetSocketId = target && newestSocket(target);
 			const targetSocket =
 				targetSocketId === undefined ? undefined : this.io.sockets.sockets.get(targetSocketId);
 
@@ -271,7 +275,7 @@ export class PeerManager {
 			}
 
 			const { file, batch } = parsed.data;
-			let targetSocketId = target.socketIds.values().next().value;
+			let targetSocketId = newestSocket(target);
 
 			if (batch?.index === 0) {
 				if (this.approvedBatches.has(batchKey(client.id, batch.id))) {
