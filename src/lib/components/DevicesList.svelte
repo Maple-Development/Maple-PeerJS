@@ -143,7 +143,13 @@
 							{@render deviceIcon(device)}
 							<div class="min-w-0 flex-1">
 								<p class="text-on-surface truncate text-base font-bold">{device.name}</p>
-								<p class="text-on-surface-variant mt-0.5 text-xs">{typeLabel(device)}</p>
+								<p class="text-on-surface-variant mt-0.5 text-xs">
+									{typeLabel(device)}
+									{#if device.trackCount !== undefined}
+										· {device.trackCount.toLocaleString()}
+										{device.trackCount === 1 ? 'track' : 'tracks'}
+									{/if}
+								</p>
 							</div>
 						</div>
 

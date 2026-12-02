@@ -110,38 +110,43 @@ export class PeerManager {
 
         client.on('peer:register', (registration) => {
 			const sessionExpiresAt = activeSession(this.db, user);
+			// if the session has expired, disconnect the client
 			if (sessionExpiresAt === undefined) {
 				client.disconnect(true);
 				return;
 			}
 
+			// validate the data
 			const parsed = deviceRegistrationSchema.safeParse(registration);
 			if (!parsed.success) {
 				return;
 			}
 
-			const { id, name, deviceType } = parsed.data;
+			const { id, name, deviceType, trackCount } = parsed.data;
 
 			if (registeredDeviceId !== undefined && registeredDeviceId !== id) {
 				return;
 			}
 
 			let accountDevices = this.accounts.get(user.id);
+			// if the account has no devices, create a new map
 			if (!accountDevices) {
 				accountDevices = new Map();
 				this.accounts.set(user.id, accountDevices);
 			}
 
 			let entry = accountDevices.get(id);
+			// if this device isn't registered, then register it
 			if (!entry) {
 				entry = {
-					device: { id, name, deviceType },
+					device: { id, name, deviceType, trackCount },
 					socketIds: new Set()
 				};
 
 				accountDevices.set(id, entry);
+				// if the device is registered, then update the info
 			} else if (registeredDeviceId === id) {
-				entry.device.name = name;
+				entry.device = { id, name, deviceType, trackCount };
 			}
 
 			entry.socketIds.add(client.id);
