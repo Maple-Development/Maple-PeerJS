@@ -11,6 +11,7 @@ export type QueueSource = 'none' | 'album' | 'playlist' | 'artist' | 'tracks' | 
 
 export const pendingRequests = writable<FriendRequests>({ incoming: [], outgoing: [] });
 export const friends = writable<Friend[]>([]);
+export const onlineFriends = writable<ReadonlySet<string>>(new Set());
 export const isLoggedIn = writable(false);
 /** The "socket" preference. socketManager connects or disconnects whenever it changes. */
 export const socketEnabled = writable(UserSettings.preferences.socket);
