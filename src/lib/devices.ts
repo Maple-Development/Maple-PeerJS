@@ -40,9 +40,7 @@ import type { FinishedTransfer, TransferOutcome as Outcome } from './transferHis
 const OFFER_TIMEOUT_MS = 10_000;
 const NEXT_FILE_TIMEOUT_MS = 30_000; // a receiver stops waiting for a batch's next file
 const MANIFEST_TIMEOUT_MS = 15_000;
-// The manifest goes through the server as one Socket.IO message, and Socket.IO drops messages
-// over 1 MB by default (maxHttpBufferSize). The margin leaves room for the rest of the message.
-const MAX_MANIFEST_BYTES = 950_000;
+const MAX_MANIFEST_BYTES = 950_000; // 950 KB, as 1MB is the max
 export const MAX_BATCH_TRACKS = 500;
 const NOTICE_MS = 5_000;
 // Sonner restarts a toast's timer each time the toast is updated, and setTimeout treats an
@@ -250,10 +248,6 @@ function record(entry: Omit<FinishedTransfer, 'endedAt'>) {
 	recorded.add(entry.id);
 	recordTransfer({ ...entry, endedAt: Date.now() });
 }
-/**
- * The album's or playlist's name, and which it is, when the file is one of a batch of it (for
- * the Transfers tab). If it's both, it's shown as the album, as in the transfer popup.
- */
 function batchOf(album?: string, playlist?: string): Partial<FinishedTransfer> {
 	if (album !== undefined) return { batchName: album, batchKind: 'album' };
 	if (playlist !== undefined) return { batchName: playlist, batchKind: 'playlist' };
@@ -334,12 +328,14 @@ function register() {
 	if (socket?.connected && id) socket.emit('peer:register', registration(id));
 }
 
+// ask the server for the latest device list
 export function refreshDevices() {
 	if (!socket) return;
 	if (socket.connected) register();
 	else socket.connect();
 }
 
+// update how many tracks are in the library
 export function reportTrackCount(count: number) {
 	if (count === trackCount) return;
 	const first = trackCount === undefined;
@@ -356,7 +352,6 @@ export function renameSelf(name: string) {
 	socket?.emit('peer:register', registration(id, trimmed));
 }
 
-/** Register this browser as a device whenever the socket (re)connects, and track the device list. */
 export function watchDevices(client: MapleSocket) {
 	socket = client;
 	const myId = getBrowserDeviceId();
@@ -418,7 +413,6 @@ export function watchDevices(client: MapleSocket) {
 		dropDevices(() => true);
 	});
 }
-/** End everything that involves a device for which `gone` is true. */
 function dropDevices(gone: (id: string) => boolean) {
 	for (const o of get(outgoingOffers)) if (gone(o.target.id)) endOutgoing(o, 'disconnected');
 	for (const { offer: o } of get(incomingTransfers)) {
@@ -1206,7 +1200,7 @@ async function cancelOutgoing(transferId: string) {
 	toast.error(`Couldn't cancel: ${reply.error}`);
 }
 
-// Null when the list is larger than MAX_MANIFEST_BYTES, because the server can't pass it on.
+// create the manifest for this device
 async function ownManifest() {
 	const all = await OPFS.get().tracks();
 	const tracks = all.map(({ id, title, artist }) => ({ id, title, artist }));
@@ -1214,7 +1208,7 @@ async function ownManifest() {
 	return size > MAX_MANIFEST_BYTES ? null : tracks;
 }
 
-// Matches by title and artist, as findDuplicate in library.ts does.
+// findDuplicate from library.ts
 const trackKey = (t: { title: string; artist: string }) => `${t.title}\0${t.artist}`;
 
 export async function planSync(deviceId: string) {
@@ -1224,26 +1218,33 @@ export async function planSync(deviceId: string) {
 		.emitWithAck('peer:manifest', { targetDeviceId: deviceId })
 		.catch(() => NO_REPLY);
 	if (!reply.ok) return reply;
+	// get the ids and keys of the tracks in the manifest
 	const ids = new Set(reply.tracks.map((t) => t.id));
 	const keys = new Set(reply.tracks.map(trackKey));
+	// find the tracks that are missing or duplicated
 	const missing: Song[] = [];
 	const duplicates: Song[] = [];
 	for (const song of await OPFS.get().tracks()) {
 		if (!ids.has(song.id)) (keys.has(trackKey(song)) ? duplicates : missing).push(song);
 	}
+	// return the missing and duplicated tracks
 	return { ok: true as const, missing, duplicates };
 }
 
 export async function sendSync(target: OwnDevice, songs: Song[], from?: Collection) {
+	// get the tracks to send
 	const { openTrackFile } = await import('./library');
 	const picked = songs.slice(0, MAX_BATCH_TRACKS);
+	// open the files
 	const files = await Promise.all(picked.map((s) => openTrackFile(s).catch(() => undefined)));
+	// create the items to send
 	const items = picked.flatMap((song, i): Item[] => {
 		const data = files[i];
 		if (!data) return [];
 		const name = song.fileName || `${song.title}.${song.ext}`;
 		return [{ song, label: song.title, data, file: { name, size: data.size, type: data.type } }];
 	});
+	// if no items, return an error
 	if (!items.length) return { ok: false, error: "Couldn't read these tracks." };
 
 	// One track goes as a single offer, unless it belongs to an album or a playlist. Those go as a
