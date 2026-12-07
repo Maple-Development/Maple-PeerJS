@@ -13,7 +13,9 @@ import {
 import { createSHA256 } from 'hash-wasm';
 import * as z from 'zod';
 
-export const CHUNK_SIZE = 16 * 1024; // may change these later depending on speed
+// 16 KiB is the largest message that every browser's WebRTC data channel delivers reliably.
+// receiveStart rejects a start message whose chunkSize or sendWindow differs from these.
+export const CHUNK_SIZE = 16 * 1024;
 export const SEND_WINDOW = 256 * 1024;
 
 const CONNECT_TIMEOUT = 15_000;
@@ -158,7 +160,6 @@ export async function sendStart(
     }
 }
 
-// wait for an ack
 export function waitForAck(conn: DataConnection, expectedOffset?: number): Promise<AckMessage> {
 	return waitOnConnection<AckMessage>(
 		conn,
@@ -168,7 +169,6 @@ export function waitForAck(conn: DataConnection, expectedOffset?: number): Promi
 	);
 }
 
-// ensure it's an ack
 function isAck(data: unknown): data is AckMessage {
 	if (typeof data !== 'object' || data === null) return false;
 	const msg = data as Record<string, unknown>;
@@ -239,7 +239,6 @@ export async function sendEnd(
 ): Promise<void> {
     if (!conn.open) throw new Error('Connection is not open');
 
-    // send checksum to make sure everything was received correctly
     const message: PeerMessage = {
         type: 'end',
         sha256
@@ -260,7 +259,7 @@ export async function receiveStart(
         conn, 
         'data', 
         'Timed out waiting for start message', 
-        (data) => // this ensures the message is actually a start message
+        (data) =>
             data !== null &&
             typeof data === 'object' &&
             'type' in data &&
@@ -385,7 +384,7 @@ export async function receiveChunks(
                 return;
             }
 
-            if ( // verify the message is actually a chunk...
+            if (
                 data === null ||
                 typeof data !== 'object' ||
                 !('type' in data) ||
@@ -411,10 +410,9 @@ export async function receiveChunks(
                 return;
             }
 
-            // update the queue offset
             queueOffset = nextOffset;
 
-            // write each chunk in the proper order
+            // onData does not wait for write(), so the writes are chained to keep the chunks in order.
             writes = writes.then(async () => {
                 if (settled) return;
                 hash.update(new Uint8Array(bytes));
@@ -439,7 +437,7 @@ export async function receiveChunks(
         conn.on('error', fail);
         conn.on('close', onClose);
 
-        // send the first ack!!
+        // sendStart waits for this ack before the first chunk goes out.
         void sendAck(0).catch(fail);
     })
 }

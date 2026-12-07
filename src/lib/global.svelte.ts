@@ -91,7 +91,6 @@ if (browser) {
 	document.addEventListener('visibilitychange', checkLibraryStorage);
 	window.setInterval(checkLibraryStorage, 5000);
 
-	// update the track count whenever the library is loaded
 	$effect.root(() => {
 		$effect(() => {
 			if (libraryLoaded) reportTrackCount(tracksState.length);

@@ -38,7 +38,9 @@ import { recordTransfer, type FinishedTransfer, type TransferOutcome } from './t
 const OFFER_TIMEOUT_MS = 10_000;
 const NEXT_FILE_TIMEOUT_MS = 30_000; // a receiver stops waiting for a batch's next file
 const MANIFEST_TIMEOUT_MS = 15_000;
-const MAX_MANIFEST_BYTES = 950_000; // 950 KB, as 1MB is the max
+// The manifest goes through the server as one Socket.IO message, and Socket.IO drops messages
+// over 1 MB by default (maxHttpBufferSize). The margin leaves room for the rest of the message.
+const MAX_MANIFEST_BYTES = 950_000;
 export const MAX_BATCH_TRACKS = 500;
 const NOTICE_MS = 5_000;
 // Sonner restarts a toast's timer each time the toast is updated, and setTimeout treats an
@@ -64,7 +66,8 @@ const CANCELLED_BY_YOU = 'You canceled this transfer.';
 const STOPPED_SENDING = 'The other device stopped sending.';
 const DEVICE_ID_KEY = 'maple-transfer-device-id';
 const NAME_KEY = 'maple-device-custom-name';
-const MAX_NAME = 40;
+// Must match the device name limit in api/validation/peer.ts.
+export const MAX_NAME = 40;
 const REGISTER_DELAY_MS = 2_000;
 
 type Reason = TransferEnded['reason'];
@@ -192,6 +195,7 @@ async function artworkToSend(image?: string | Blob): Promise<TransferredArtwork 
 }
 
 /** A cover's MIME type. Covers saved in OPFS don't keep theirs, so it's read from the bytes. */
+/** AI-Generated */
 async function imageType(image: Blob): Promise<string> {
 	if (image.type.startsWith('image/')) return image.type;
 	const b = new Uint8Array(await image.slice(0, 12).arrayBuffer());
@@ -337,14 +341,14 @@ function register() {
 	}
 }
 
-// ask the server for the latest device list
 export function refreshDevices() {
 	if (!socket) return;
 	if (socket.connected) register();
 	else socket.connect();
 }
 
-// update how many tracks are in the library
+// The first count registers at once. Later changes wait REGISTER_DELAY_MS, so that a run of
+// library changes sends one registration.
 export function reportTrackCount(count: number) {
 	if (count === trackCount) return;
 	const first = trackCount === undefined;
@@ -1280,7 +1284,7 @@ export function renameSelf(name: string) {
 	socket?.emit('peer:register', registration(id, trimmed));
 }
 
-// create the manifest for this device
+// Null when the list is larger than MAX_MANIFEST_BYTES, because the server can't pass it on.
 async function ownManifest() {
 	const tracks = (await OPFS.get().tracks()).map(({ id, title, artist }) => ({
 		id,
@@ -1302,24 +1306,21 @@ async function fetchManifest(targetDeviceId: string): Promise<ManifestReply> {
 	}
 }
 
-// findDuplicate from library.ts
+// Matches by title and artist, as findDuplicate in library.ts does.
 const trackKey = (t: { title: string; artist: string }) => `${t.title}\0${t.artist}`;
 
 export async function planSync(deviceId: string) {
 	const reply = await fetchManifest(deviceId);
 	if (!reply.ok) return reply;
-	// get the ids and keys of the tracks in the manifest
 	const ids = new Set(reply.tracks.map((t) => t.id));
 	const keys = new Set(reply.tracks.map(trackKey));
 
-	// find the tracks that are missing or duplicated
 	const missing: Song[] = [];
 	const duplicates: Song[] = [];
 	for (const song of await OPFS.get().tracks()) {
 		if (!ids.has(song.id)) (keys.has(trackKey(song)) ? duplicates : missing).push(song);
 	}
 
-	// return the missing and duplicated tracks
 	return { ok: true as const, missing, duplicates };
 }
 
@@ -1328,14 +1329,11 @@ export async function sendSync(
 	songs: Song[],
 	from?: TracksCollection
 ): Promise<TransferReply> {
-	// get the tracks to send
 	const { openTrackFile } = await import('./library');
 	const picked = songs.slice(0, MAX_BATCH_TRACKS);
 
-	// open the files
 	const files = await Promise.all(picked.map((s) => openTrackFile(s).catch(() => undefined)));
 
-	// create the items to send
 	const items = picked.flatMap((song, i): OutgoingBatchItem[] => {
 		const data = files[i];
 		if (!data) return [];
@@ -1343,7 +1341,6 @@ export async function sendSync(
 		return [{ song, label: song.title, data, file: { name, size: data.size, type: data.type } }];
 	});
 
-	// if no items, return an error
 	if (!items.length) return { ok: false, error: "Couldn't read these tracks." };
 
 	// One track goes as a single offer, unless it is an album's or a playlist's. Those go as a

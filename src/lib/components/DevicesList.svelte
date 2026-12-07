@@ -8,6 +8,7 @@
 		incomingBatches,
 		isBatchOver,
 		MAX_BATCH_TRACKS,
+		MAX_NAME,
 		outgoingBatch,
 		planSync,
 		refreshDevices,
@@ -16,8 +17,6 @@
 		selfId
 	} from '$lib/devices';
 	import SelectTracks from './SelectTracks.svelte';
-
-	const MAX_NAME = 40; // max name allowed
 
 	let selecting = $state(false);
 	let renaming = $state(false);
@@ -31,11 +30,13 @@
 	type ReadyPlan = Extract<Plan, { ok: true }>;
 
 	const plans = new SvelteMap<string, Plan>();
-	
-	// eslint-disable-next-line svelte/prefer-svelte-reactivity
-	const comparedAt = new Map<string, { counts: string }>(); 
 
-	// don't compare if a batch is active
+	// Not reactive on purpose: the effect below writes to it, and a SvelteMap would make the
+	// effect run again after each write.
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity
+	const comparedAt = new Map<string, { counts: string }>();
+
+	// Track counts change with every file of a batch, so comparing waits until the batch ends.
 	let batchActive = $derived(
 		($outgoingBatch && !isBatchOver($outgoingBatch)) ||
 			$incomingBatches.some((b) => !isBatchOver(b))
@@ -43,9 +44,8 @@
 
 	const countsOf = (device: OwnDevice) => `${device.trackCount}:${trackCount}`;
 
-	// compare if the library counts have changed
 	$effect(() => {
-		// if a device goes offline, it needs to be compared when back | Fixes the initial sync issue
+		// Forget a device that went offline, so that it is compared again when it comes back.
 		for (const id of comparedAt.keys()) {
 			if (!others.some((d) => d.id === id)) {
 				comparedAt.delete(id);
@@ -77,7 +77,6 @@
 		}
 	}
 
-	// open the send popup with this device picked
 	function sync(device: OwnDevice, plan: ReadyPlan) {
 		const songs = [...plan.missing, ...plan.duplicates].slice(0, MAX_BATCH_TRACKS);
 		void openSendPopup({ songs, targetId: device.id });
@@ -124,7 +123,6 @@
 		aria-hidden="true"
 	>
 		<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24">
-			<!-- Phone or laptop icon, depending on the device type -->
 			<path
 				fill="currentColor"
 				d={device.deviceType === 'mobile'
@@ -161,14 +159,12 @@
 		</div>
 
 		<div class="flex flex-col gap-3">
-			<!-- this device -->
 			{#if self}
 				<div class="bg-surface-container flex flex-col gap-4 rounded-3xl p-4 sm:p-5">
 					<div class="flex flex-wrap items-center justify-between gap-3">
 						<div class="flex min-w-0 flex-1 items-center gap-3.5">
 							{@render deviceIcon(self, true)}
 
-							<!-- Rename editor -->
 							{#if renaming}
 								<div class="flex min-w-0 flex-1 items-center gap-2">
 									<input
@@ -212,7 +208,6 @@
 				</div>
 			{/if}
 
-			<!-- all other devices -->
 			{#each others as device (device.id)}
 				{@const plan = plans.get(device.id)}
 				<div class="bg-surface-container flex flex-col gap-4 rounded-3xl p-4 sm:p-5">
@@ -229,7 +224,6 @@
 									{/if}
 								</p>
 								<p class="text-on-surface-variant mt-0.5 text-xs">
-									<!-- show sync info, such as how many tracks are missing or duplicated -->
 									{#if !plan}
 										Comparing libraries…
 									{:else if !plan.ok}
@@ -258,7 +252,6 @@
 									>Sync</Button
 								>
 							{/if}
-							<!-- Opens the track picker -->
 							<Button variant="tonal" onclick={() => (selecting = true)}>Send</Button>
 						</div>
 					</div>
