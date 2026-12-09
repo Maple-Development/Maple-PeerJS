@@ -41,7 +41,8 @@
 		sendSync,
 		tracksToSend,
 		type BatchDuplicateChoice,
-		type IncomingBatch
+		type IncomingBatch,
+		type SendTarget
 	} from '$lib/devices';
 
 	const MAX_NAME = 40;
@@ -334,7 +335,9 @@
 
 	async function sendPicked() {
 		const picked = $tracksToSend;
-		const to = target;
+		const to: SendTarget | undefined = friendTarget
+			? { id: friendTarget.id, name: friendName(friendTarget), deviceType: 'desktop', friend: true }
+			: target;
 		if (!picked || !to || !readableCount || sending) return;
 		sending = true;
 		sendError = undefined;
