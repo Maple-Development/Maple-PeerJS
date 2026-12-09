@@ -29,6 +29,7 @@ import { goto } from '$app/navigation';
 import { resolve } from '$app/paths';
 import { IFS } from './ifs';
 import { OPFS } from './opfs';
+import { onlineFriends } from './store';
 import { INTERNAL_LOCATION } from './preferences/usersettings';
 import { recordTransfer } from './transferHistory';
 import type { FinishedTransfer, TransferOutcome as Outcome } from './transferHistory';
@@ -80,6 +81,7 @@ export type BatchDuplicateChoice = DuplicateChoice | 'skip';
 type Sent<M> = { metadata: M; artwork?: Artwork };
 /** The album or playlist a track is sent as part of, if any. */
 type Collection = { album?: Sent<AlbumMeta>; playlist?: Sent<PlaylistMeta> };
+export type SendTarget = OwnDevice & { friend?: boolean };
 type Item = { song: Meta; label: string; file: TransferFile; data: Blob };
 
 export interface IncomingTransfer {
@@ -97,7 +99,7 @@ export interface IncomingTransfer {
 
 interface OutgoingOffer extends Item, Collection {
 	transferId: string;
-	target: OwnDevice;
+	target: SendTarget;
 	status: 'pending' | 'accepted' | 'cancelled' | 'failed';
 	sent: number;
 	completed?: boolean;
@@ -107,7 +109,7 @@ interface OutgoingOffer extends Item, Collection {
 
 interface OutgoingBatch extends Collection {
 	id: string;
-	target: OwnDevice;
+	target: SendTarget;
 	items: Item[];
 	index: number;
 	status: 'offered' | 'sending' | BatchEnd;
@@ -360,8 +362,17 @@ export function watchDevices(client: MapleSocket) {
 		client.emit('peer:register', registration(await myId));
 	});
 	client.on('peer:devices', (list) => {
+		const gone = get(devices).filter((d) => !list.some((device) => device.id === d.id));
 		devices.set(list);
-		dropDevices((id) => !list.some((device) => device.id === id));
+		dropDevices((id) => gone.some((d) => d.id === id));
+	});
+
+	client.on('peer:friends', (ids) => onlineFriends.set(new Set(ids)));
+
+	client.on('peer:answered', ({ transferId }) => {
+		const batchId = incoming.find(transferId)?.batchId;
+		if (batchId) incomingBatches.update((list) => list.filter((b) => b.id !== batchId));
+		closeIncoming(transferId);
 	});
 	client.on('peer:incoming', (offer) => {
 		if (offer.batch) receiveBatchOffer(offer, offer.batch);
@@ -372,7 +383,9 @@ export function watchDevices(client: MapleSocket) {
 		if (offer?.status !== 'pending' || offer.cancelling) return;
 		if (!accepted) return endOutgoing(offer, 'cancelled');
 		// Make sure the other device hasn't gone offline since it answered.
-		const online = get(devices).some((d) => d.id === offer.target.id);
+		const online = offer.target.friend
+			? get(onlineFriends).has(offer.target.id)
+			: get(devices).some((d) => d.id === offer.target.id);
 		if (!client.connected || !online) return endOutgoing(offer, 'disconnected');
 		outgoing.update(transferId, { status: 'accepted' });
 		const batch = get(outgoingBatch);
@@ -410,6 +423,7 @@ export function watchDevices(client: MapleSocket) {
 	});
 	client.on('disconnect', () => {
 		devices.set([]);
+		onlineFriends.set(new Set());
 		dropDevices(() => true);
 	});
 }
@@ -864,7 +878,7 @@ function describeBatch(batch: OutgoingBatch): string {
 	return `${batch.items.length} tracks`;
 }
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-async function sendBatch(target: OwnDevice, items: Item[], unreadable = 0, from: Collection = {}) {
+async function sendBatch(target: SendTarget, items: Item[], unreadable = 0, from: Collection = {}) {
 	const fail = (error: string): TransferReply => ({ ok: false, error });
 	const fewest = from.album || from.playlist ? 1 : 2;
 	if (items.length < fewest || items.length > MAX_BATCH_TRACKS) {
@@ -1163,12 +1177,13 @@ const finishTransfer = (transferId: string, outcome: 'completed' | 'failed') =>
 const respondToOffer = (transferId: string, accepted: boolean) =>
 	request('peer:respond', { transferId, accepted });
 
-async function sendOffer(target: OwnDevice, item: Item, batch?: TransferBatch, from?: Collection) {
+async function sendOffer(target: SendTarget, item: Item, batch?: TransferBatch, from?: Collection) {
 	const strip = (key: string, value: unknown) =>
 		['image', 'source'].includes(key) ? undefined : value;
 	const song: Meta = JSON.parse(JSON.stringify(item.song, strip));
 	const { file, data, label } = item;
-	const payload = { targetDeviceId: target.id, file, ...(batch && { batch }) };
+	const to = target.friend ? { friendId: target.id } : { targetDeviceId: target.id };
+	const payload = { ...to, file, ...(batch && { batch }) };
 	const reply = await request('peer:offer', payload);
 	if (!reply.ok) return reply;
 	const { transferId } = reply;
@@ -1231,7 +1246,7 @@ export async function planSync(deviceId: string) {
 	return { ok: true as const, missing, duplicates };
 }
 
-export async function sendSync(target: OwnDevice, songs: Song[], from?: Collection) {
+export async function sendSync(target: SendTarget, songs: Song[], from?: Collection) {
 	// get the tracks to send
 	const { openTrackFile } = await import('./library');
 	const picked = songs.slice(0, MAX_BATCH_TRACKS);
