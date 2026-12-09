@@ -216,7 +216,9 @@
 			.filter((f) => $onlineFriends.has(f.id))
 			.sort((a, b) => friendName(a).localeCompare(friendName(b), undefined, { sensitivity: 'base' }))
 	);
-	let friendTarget = $derived(friendTargets.find((f) => f.id === pickedId));
+	let friendTarget = $derived(
+		friendTargets.find((f) => f.id === pickedId) ?? (targets.length ? undefined : friendTargets[0])
+	);
 	const pfpErrors = new SvelteSet<string>();
 	// The first device is picked until the user picks another, or if theirs goes offline.
 	let target = $derived(
