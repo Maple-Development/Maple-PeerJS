@@ -66,8 +66,12 @@ export class PeerManager {
 	}
 
 	private publishPresence(id: string): void {
-		for (const friendId of this.onlineFriends(id)) {
-			this.io.to(accountRoom(friendId)).emit('peer:friends', this.onlineFriends(friendId));
+		this.refreshFriends(...this.onlineFriends(id));
+	}
+
+	refreshFriends(...ids: string[]): void {
+		for (const id of ids) {
+			if (this.accounts.has(id)) this.io.to(accountRoom(id)).emit('peer:friends', this.onlineFriends(id));
 		}
 	}
 
